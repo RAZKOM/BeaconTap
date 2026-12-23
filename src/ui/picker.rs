@@ -7,6 +7,7 @@ use egui_extras::{Column, TableBuilder};
 use std::collections::HashMap;
 use std::sync::mpsc::{channel, Receiver};
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchForm {
     pub exe: String,
     pub args: String,
@@ -14,8 +15,9 @@ pub struct LaunchForm {
     pub elevated: bool,
 }
 
+#[derive(Clone, Debug)]
 pub enum PickerAction {
-    Attach(ProcessEntry, Vec<ProcessEntry>),
+    Attach(ProcessEntry),
     Launch(LaunchForm),
 }
 
@@ -55,12 +57,7 @@ impl Default for Picker {
             icons_raw: HashMap::new(),
             icons: HashMap::new(),
             selected_pid: None,
-            launch: LaunchForm {
-                exe: String::new(),
-                args: String::new(),
-                hold: false,
-                elevated: false,
-            },
+            launch: LaunchForm::default(),
             tab: Tab::Running,
             follow_same_name: false,
         }
@@ -122,6 +119,11 @@ impl Picker {
                             icons.len()
                         );
                         self.entries = list;
+                        // The selected program may have exited since the last look.
+                        let gone = |pid| !self.entries.iter().any(|e| e.pid == pid);
+                        if self.selected_pid.is_some_and(gone) {
+                            self.selected_pid = None;
+                        }
                         self.icons_raw = icons;
                         self.icons.clear();
                     }
@@ -340,8 +342,7 @@ impl Picker {
             }
         });
         if let Some(idx) = chosen {
-            let entry = self.entries[idx].clone();
-            action = Some(PickerAction::Attach(entry, self.entries.clone()));
+            action = Some(PickerAction::Attach(self.entries[idx].clone()));
         }
         action
     }

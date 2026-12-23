@@ -143,8 +143,27 @@ pub fn wifi_to_ethernet(frame: &[u8]) -> Option<Vec<u8>> {
 pub struct ClientHello {
     /// `server_name` extension, lowercased, trailing dot removed.
     pub sni: Option<String>,
-    /// `encrypted_client_hello` extension present: `sni` is then only the public outer name.
+    /// `encrypted_client_hello` extension present. That alone does not mean `sni` is a decoy,
+    /// see [`ClientHello::hides_name`].
     pub ech: bool,
+}
+
+/// Outer names of Encrypted Client Hello deployments: what a client says in the clear when the
+/// real name is inside the encrypted part. Every site behind Cloudflare shares this one.
+const ECH_FRONTS: &[&str] = &["cloudflare-ech.com"];
+
+impl ClientHello {
+    /// Is the real server name hidden? Browsers put a dummy ECH extension in every hello so
+    /// that the real ones do not stand out (GREASE, RFC 9849 section 6.2), and then `sni` is
+    /// the true name. The two cannot be told apart by the extension, only by the outer name
+    /// being a known front.
+    pub fn hides_name(&self) -> bool {
+        self.ech
+            && self
+                .sni
+                .as_deref()
+                .is_none_or(|n| ECH_FRONTS.contains(&n))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

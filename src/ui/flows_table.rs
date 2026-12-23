@@ -7,6 +7,7 @@ use super::{age, fmt_bytes, subtree};
 use crate::model::{now, Flow, FlowId, FlowState, ProcessKey, Proto, Snapshot};
 use egui::{Color32, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
+use std::rc::Rc;
 use time::{OffsetDateTime, UtcOffset};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -33,7 +34,7 @@ struct Cache {
     proto: Option<Proto>,
     hide_closed: bool,
     selected: Option<ProcessKey>,
-    rows: Vec<usize>,
+    rows: Rc<Vec<usize>>,
     hidden_loopback: usize,
 }
 
@@ -171,7 +172,7 @@ impl FlowsTable {
             proto: self.proto,
             hide_closed: self.hide_closed,
             selected,
-            rows,
+            rows: Rc::new(rows),
             hidden_loopback,
         });
     }
@@ -288,7 +289,7 @@ impl FlowsTable {
         if !self.cache_valid(snapshot, selected) {
             self.rebuild(snapshot, selected);
         }
-        let rows: Vec<usize> = self.cache.as_ref().map(|c| c.rows.clone()).unwrap_or_default();
+        let rows = self.cache.as_ref().map(|c| c.rows.clone()).unwrap_or_default();
         ui.horizontal(|ui| {
             ui.weak(format!(
                 "{} of {} flows",
@@ -375,7 +376,7 @@ impl FlowsTable {
                         ui,
                         SortKey::State,
                         "State",
-                        "connecting, established or closed; datagram for UDP.",
+                        "open or closed; datagram for UDP, which has no connection to open.",
                     )
                 });
                 h.col(|ui| {
@@ -389,7 +390,7 @@ impl FlowsTable {
                     self.header_button(ui, SortKey::LastSeen, "Last", "How long ago the connection was last seen.")
                 });
                 h.col(|ui| {
-                    self.header_button(ui, SortKey::FirstSeen, "First", "How long ago the connection was first seen.")
+                    self.header_button(ui, SortKey::FirstSeen, "First", "The time the connection was first seen.")
                 });
             })
             .body(|body| {
@@ -456,7 +457,6 @@ impl FlowsTable {
                     });
                     row.col(|ui| {
                         let (txt, col) = match f.state {
-                            FlowState::Connecting => ("connecting", Color32::YELLOW),
                             FlowState::Established => ("open", Color32::LIGHT_GREEN),
                             FlowState::Closed => ("closed", Color32::GRAY),
                             FlowState::Datagram => ("datagram", Color32::LIGHT_BLUE),

@@ -1,13 +1,18 @@
 //! Small Win32 helpers shared by the capture modules.
 
+use super::CaptureError;
 use crate::model::{filetime_to_timestamp, Timestamp};
-use windows::core::PWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, UNICODE_STRING};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, FILETIME, HANDLE,
+    UNICODE_STRING,
+};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    CreateMutexW, GetProcessTimes, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 
@@ -27,6 +32,49 @@ impl Drop for OwnedHandle {
             unsafe {
                 let _ = CloseHandle(self.0);
             }
+        }
+    }
+}
+
+/// A named mutex used as a machine-wide "someone is doing this" flag. Windows drops it with the
+/// process, so a crash cannot leave it behind.
+pub struct NamedLock(#[allow(dead_code)] OwnedHandle);
+
+// The handle is only ever closed, and any thread may do that.
+unsafe impl Send for NamedLock {}
+unsafe impl Sync for NamedLock {}
+
+impl NamedLock {
+    /// `Ok(None)` when someone else holds it.
+    pub fn acquire(name: &str) -> Result<Option<Self>, CaptureError> {
+        let name_w = to_wide(name);
+        // Safety: the name is NUL terminated; the handle is owned by OwnedHandle. The last error
+        // is read straight after the call, which is how an existing mutex is reported.
+        let (created, last) = unsafe {
+            let h = CreateMutexW(None, false, PCWSTR(name_w.as_ptr()));
+            (h, GetLastError())
+        };
+        match created {
+            Ok(h) => {
+                let h = OwnedHandle(h);
+                Ok((last != ERROR_ALREADY_EXISTS).then_some(NamedLock(h)))
+            }
+            // Held by an instance whose mutex this token may not open.
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => Ok(None),
+            Err(e) => Err(CaptureError::win32("CreateMutex", e)),
+        }
+    }
+}
+
+/// Close the console window Windows opened for this process, unless a shell or a script is
+/// attached to it too. The exe is a console program so that `--headless` can print and be
+/// waited for; started from the desktop, that window would only sit behind the real one.
+pub fn drop_own_console() {
+    let mut pids = [0u32; 2];
+    // Safety: plain calls; the buffer length is passed along with it.
+    unsafe {
+        if GetConsoleProcessList(&mut pids) == 1 {
+            let _ = FreeConsole();
         }
     }
 }
@@ -183,4 +231,19 @@ pub fn current_process_elevated() -> bool {
     // Safety: pseudo handle, never needs closing.
     let me = unsafe { windows::Win32::System::Threading::GetCurrentProcess() };
     is_elevated_token(me).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_named_lock_has_one_holder_at_a_time() {
+        let name = format!("Local\\BeaconTap-test-{}", std::process::id());
+        let first = NamedLock::acquire(&name).unwrap();
+        assert!(first.is_some());
+        assert!(NamedLock::acquire(&name).unwrap().is_none());
+        drop(first);
+        assert!(NamedLock::acquire(&name).unwrap().is_some());
+    }
 }

@@ -7,7 +7,7 @@ use super::winutil::{create_time, is_elevated_token, to_wide, OwnedHandle};
 use super::CaptureError;
 use crate::model::Timestamp;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{
@@ -17,7 +17,8 @@ use windows::Win32::Security::{
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::Threading::{
     CreateProcessW, CreateProcessWithTokenW, DeleteProcThreadAttributeList,
-    InitializeProcThreadAttributeList, OpenProcessToken, UpdateProcThreadAttribute,
+    InitializeProcThreadAttributeList, OpenProcessToken, TerminateProcess,
+    UpdateProcThreadAttribute,
     CREATE_NEW_CONSOLE, CREATE_PROCESS_LOGON_FLAGS, CREATE_SUSPENDED,
     CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST,
     PROCESS_CREATE_PROCESS, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
@@ -113,6 +114,29 @@ impl Launched {
     }
 }
 
+impl Drop for Launched {
+    /// A target still on hold has not run one instruction. With this handle gone nothing could
+    /// ever resume it, so end it rather than leave a frozen process behind.
+    fn drop(&mut self) {
+        if !self.resumed {
+            log::info!("{} (PID {}) was never resumed; ending it", self.name, self.pid);
+            // Safety: the process handle is ours, with full access from process creation.
+            let _ = unsafe { TerminateProcess(self.process.raw(), 1) };
+        }
+    }
+}
+
+/// The program's full path and the folder it starts in: `cwd` when given, else its own. A bare
+/// `tool.exe` has an empty parent, which CreateProcess refuses as a folder.
+fn resolve_paths(exe: &Path, cwd: Option<&Path>) -> (PathBuf, Option<PathBuf>) {
+    let exe = std::path::absolute(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let cwd = cwd
+        .filter(|c| !c.as_os_str().is_empty())
+        .or_else(|| exe.parent())
+        .map(Path::to_path_buf);
+    (exe, cwd)
+}
+
 /// An environment block from `CreateEnvironmentBlock`, freed on drop.
 struct EnvBlock(*mut c_void);
 
@@ -135,20 +159,21 @@ impl Drop for EnvBlock {
 }
 
 pub fn launch(opts: &LaunchOptions) -> Result<Launched, CaptureError> {
-    if !opts.exe.is_file() {
+    let (exe, cwd) = resolve_paths(&opts.exe, opts.cwd.as_deref());
+    if !exe.is_file() {
         return Err(CaptureError::Other(format!(
             "{} is not a file",
-            opts.exe.display()
+            exe.display()
         )));
     }
-    let exe_str = opts.exe.to_string_lossy().to_string();
+    let exe_str = exe.to_string_lossy().to_string();
     let mut cmdline = quote_arg(&exe_str);
     if !opts.args.trim().is_empty() {
         cmdline.push(' ');
         cmdline.push_str(opts.args.trim());
     }
     let mut cmd_w = to_wide(&cmdline);
-    let cwd_w = opts.cwd.as_ref().map(|c| to_wide(&c.to_string_lossy()));
+    let cwd_w = cwd.as_ref().map(|c| to_wide(&c.to_string_lossy()));
     let cwd = cwd_w
         .as_ref()
         .map(|w| PCWSTR(w.as_ptr()))
@@ -224,8 +249,7 @@ pub fn launch(opts: &LaunchOptions) -> Result<Launched, CaptureError> {
             }
         }
     }
-    let name = opts
-        .exe
+    let name = exe
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| exe_str.clone());
@@ -411,5 +435,50 @@ fn shell_process_handle(
         OpenProcess(access, false, pid)
             .map(OwnedHandle)
             .map_err(|e| CaptureError::win32("OpenProcess(shell)", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capture::winutil::open_limited;
+
+    #[test]
+    fn a_bare_exe_name_starts_in_its_own_folder() {
+        let here = std::env::current_dir().unwrap();
+        let (exe, cwd) = resolve_paths(Path::new("tool.exe"), Some(Path::new("")));
+        assert_eq!(exe, here.join("tool.exe"));
+        assert_eq!(cwd.as_deref(), Some(here.as_path()));
+        let (_, cwd) = resolve_paths(Path::new("C:\\a\\tool.exe"), Some(Path::new("D:\\work")));
+        assert_eq!(cwd, Some(PathBuf::from("D:\\work")));
+    }
+
+    #[test]
+    fn a_target_that_was_never_resumed_does_not_stay_behind() {
+        let root = std::env::var("SystemRoot").unwrap();
+        let l = launch(&LaunchOptions {
+            exe: format!("{root}\\System32\\whoami.exe").into(),
+            args: String::new(),
+            cwd: None,
+            hold: true,
+            deelevate: Deelevation::None,
+        })
+        .unwrap();
+        let (pid, created) = (l.pid, l.create_time);
+        let watch = open_limited(pid).unwrap();
+        drop(l);
+        // Safety: the handle is live; it only lacks SYNCHRONIZE, so poll the exit code.
+        let mut code = 259u32; // STILL_ACTIVE
+        for _ in 0..100 {
+            unsafe {
+                windows::Win32::System::Threading::GetExitCodeProcess(watch.raw(), &mut code)
+            }
+            .unwrap();
+            if code != 259 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(code, 1, "PID {pid} started {created} is still there");
     }
 }

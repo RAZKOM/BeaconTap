@@ -104,6 +104,13 @@ pub fn run(seconds: u64) -> i32 {
         eprintln!("not elevated: run this from an administrator prompt");
         return 2;
     }
+    let _lock = match super::capture_lock() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("spike: {e}");
+            return 1;
+        }
+    };
     super::etw::stop_stale_sessions();
     let _ = ferrisetw2::trace::stop_trace_by_name("BeaconTap-Spike-Manifest");
     let _ = ferrisetw2::trace::stop_trace_by_name("BeaconTap-Spike-Packets");

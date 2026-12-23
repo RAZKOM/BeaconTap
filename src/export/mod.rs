@@ -74,6 +74,8 @@ struct FlowJson<'a> {
     encrypted_dns: Option<String>,
     state: &'static str,
     loopback: bool,
+    /// Already open when the capture began; the counters start there.
+    pre_existing: bool,
     up: CounterJson,
     down: CounterJson,
     first_seen: String,
@@ -130,6 +132,7 @@ fn flow_json<'a>(snapshot: &Snapshot, f: &'a Flow) -> FlowJson<'a> {
         encrypted_dns: crate::model::doh::encrypted_dns(f).map(|e| e.label()),
         state: f.state.label(),
         loopback: f.loopback,
+        pre_existing: f.pre_existing,
         up: c(&f.up),
         down: c(&f.down),
         first_seen: ts_iso(f.first_seen),
@@ -236,9 +239,9 @@ pub const FLOWS_CSV_HEADER: &[&str] = &[
     "packets_down",
     "first_seen",
     "last_seen",
+    "pre_existing",
 ];
 
-/// Every flow in the snapshot, one row each, loopback included (see the `loopback` column).
 /// `beacontap-<target>-<stamp>`: the base name every export of a session shares.
 pub fn file_stem(target: Option<&str>, now: Timestamp) -> String {
     let target: String = target
@@ -320,6 +323,7 @@ pub fn write_session(
     Ok(out)
 }
 
+/// Every flow in the snapshot, one row each, loopback included (see the `loopback` column).
 pub fn flows_csv(snapshot: &Snapshot) -> String {
     let mut out = csv_line(&FLOWS_CSV_HEADER.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     for f in &snapshot.flows {
@@ -345,6 +349,7 @@ pub fn flows_csv(snapshot: &Snapshot) -> String {
             f.down.packets.to_string(),
             ts_iso(f.first_seen),
             ts_iso(f.last_seen),
+            f.pre_existing.to_string(),
         ];
         out.push_str(&csv_line(&row));
     }
@@ -451,6 +456,7 @@ mod tests {
                 scope: DnsScope::Process,
             },
             loopback: false,
+            pre_existing: false,
         };
         let mut nodes = HashMap::new();
         nodes.insert(key, node);
@@ -491,7 +497,7 @@ mod tests {
         assert_eq!(lines[0].split(',').count(), FLOWS_CSV_HEADER.len());
         assert_eq!(
             lines[1],
-            "0,curl.exe,42,TCP,outbound,192.168.1.2,5000,104.20.23.154,443,example.com,dns,closed,false,10,0,70,0,1,0,2023-11-14T22:13:20.001Z,2023-11-14T22:13:20.002Z"
+            "0,curl.exe,42,TCP,outbound,192.168.1.2,5000,104.20.23.154,443,example.com,dns,closed,false,10,0,70,0,1,0,2023-11-14T22:13:20.001Z,2023-11-14T22:13:20.002Z,false"
         );
         let d = destinations_csv(&s);
         let lines: Vec<&str> = d.lines().collect();

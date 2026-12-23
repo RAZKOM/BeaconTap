@@ -3,7 +3,9 @@
 //! the public resolvers and the ports the protocols use; no state, no network.
 
 use crate::model::{normalize_ip, Flow, Proto};
+use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EncryptedDns {
@@ -140,14 +142,21 @@ fn name_matches(name: &str, suffix: &str) -> bool {
 
 /// The provider behind a resolver address, if listed.
 pub fn provider_by_address(ip: IpAddr) -> Option<&'static str> {
+    static BY_ADDR: LazyLock<HashMap<IpAddr, &'static str>> = LazyLock::new(|| {
+        PROVIDERS
+            .iter()
+            .flat_map(|p| p.addrs.iter().map(move |a| (a, p.name)))
+            .filter_map(|(a, name)| Some((a.parse().ok()?, name)))
+            .collect()
+    });
     let ip = normalize_ip(ip);
+    if let Some(name) = BY_ADDR.get(&ip) {
+        return Some(name);
+    }
     let text = ip.to_string();
     PROVIDERS
         .iter()
-        .find(|p| {
-            p.addrs.iter().any(|a| a.parse::<IpAddr>().ok() == Some(ip))
-                || p.prefixes.iter().any(|pre| text.starts_with(pre))
-        })
+        .find(|p| p.prefixes.iter().any(|pre| text.starts_with(pre)))
         .map(|p| p.name)
 }
 
@@ -163,6 +172,10 @@ pub fn provider_by_name(name: &str) -> Option<&'static str> {
 /// Is this flow a conversation with an encrypted DNS resolver?
 pub fn encrypted_dns(f: &Flow) -> Option<EncryptedDns> {
     let port = f.key.remote.port();
+    // Asked for every flow on every refresh, so rule out the bulk before any lookup.
+    if port != 443 && port != 853 {
+        return None;
+    }
     let provider = f
         .name
         .name()
@@ -212,6 +225,7 @@ mod tests {
                 None => NameHint::None,
             },
             loopback: false,
+            pre_existing: false,
         }
     }
 

@@ -3,12 +3,12 @@
 use super::destinations::DestinationsView;
 use super::flows_table::FlowsTable;
 use super::help::HelpWindow;
-use super::picker::{Picker, PickerAction};
+use super::picker::{LaunchForm, Picker, PickerAction};
 use super::timeline::TimelineView;
 use super::tree_pane::TreePane;
 use super::{fmt_bytes, fmt_count};
 use crate::capture::launch::{launch, Deelevation, LaunchOptions, Launched};
-use crate::capture::{elevation, CaptureHandle};
+use crate::capture::{connections, elevation, process_list, CaptureHandle};
 use crate::export;
 use crate::model::runner::spawn_engine;
 use crate::model::{
@@ -32,11 +32,50 @@ const DUMP_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, Default)]
 pub struct StartupAction {
     pub attach: Option<u32>,
-    pub launch: Option<(String, String)>,
+    pub launch: Option<LaunchForm>,
     /// Turn the packet layer on as soon as capture starts, before a launched target runs.
     pub packets: bool,
     /// `--follow-name`: also adopt new processes named like a tracked one.
     pub follow_same_name: bool,
+    /// `--log`, only so that a relaunch as administrator can pass it on.
+    pub log: bool,
+}
+
+/// The command line that makes a new BeaconTap carry on with what was asked of this one.
+fn relaunch_args(pending: Option<&PickerAction>, cli: &StartupAction) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+    match pending {
+        Some(PickerAction::Attach(entry)) => {
+            args.extend(["--attach".into(), entry.pid.to_string()]);
+        }
+        Some(PickerAction::Launch(form)) => {
+            // An elevated process may start in another folder, so the path has to be complete.
+            let exe = std::path::absolute(&form.exe)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| form.exe.clone());
+            args.extend(["--launch".into(), exe]);
+            if !form.args.trim().is_empty() {
+                args.extend(["--args".into(), form.args.clone()]);
+            }
+            if form.hold {
+                args.push("--hold".into());
+            }
+            if form.elevated {
+                args.push("--as-admin".into());
+            }
+        }
+        None => {}
+    }
+    for (on, flag) in [
+        (cli.packets, "--packets"),
+        (cli.follow_same_name, "--follow-name"),
+        (cli.log, "--log"),
+    ] {
+        if on {
+            args.push(flag.into());
+        }
+    }
+    args
 }
 
 struct Toast {
@@ -72,6 +111,10 @@ pub struct App {
     toasts: Vec<Toast>,
     elevated: bool,
     startup: Option<StartupAction>,
+    /// Switches from the command line. They hold for this run and are not saved as settings.
+    cli: StartupAction,
+    /// What the user asked to watch before there were rights to, for the relaunch.
+    pending: Option<PickerAction>,
     last_rate_check: Instant,
     last_seen: u64,
     events_per_sec: f64,
@@ -138,7 +181,9 @@ impl App {
             view: View::Connections,
             toasts: Vec::new(),
             elevated: elevation::is_elevated(),
+            cli: startup.clone(),
             startup: Some(startup),
+            pending: None,
             last_rate_check: Instant::now(),
             last_seen: 0,
             events_per_sec: 0.0,
@@ -162,33 +207,54 @@ impl App {
     /// The settings as the views currently have them.
     fn current_settings(&self) -> Settings {
         Settings {
-            packets: self.packets_wanted,
+            packets: if self.cli.packets {
+                self.settings.packets
+            } else {
+                self.packets_wanted
+            },
             show_loopback: self.flows.show_loopback,
             hide_closed: self.flows.hide_closed,
             group_by_domain: self.dests.rollup,
             timeline_window_secs: self.timeline.window_secs,
             export_dir: self.settings.export_dir.clone(),
-            follow_same_name: self.picker.follow_same_name,
+            follow_same_name: if self.cli.follow_same_name && self.picker.follow_same_name {
+                self.settings.follow_same_name
+            } else {
+                self.picker.follow_same_name
+            },
             window_size: self.window_size,
             window_maximized: self.window_maximized,
         }
     }
 
+    fn save_settings(&self) {
+        match settings::save(&self.current_settings()) {
+            Ok(p) => log::info!("settings saved to {}", p.display()),
+            Err(e) => log::warn!("settings not saved: {e}"),
+        }
+    }
+
     // ---- Export ----
 
-    fn export_file_name(&self, ext: &str) -> String {
+    /// The names the headless runner gives the same files.
+    fn export_file_name(&self, what: &str, ext: &str) -> String {
+        let suffix = match what {
+            "flows" => "-connections",
+            "destinations" => "-destinations",
+            _ => "",
+        };
         format!(
-            "{}.{ext}",
+            "{}{suffix}.{ext}",
             export::file_stem(self.snapshot.target.as_deref(), now())
         )
     }
 
     /// Save dialog for one export. Remembers the folder.
-    fn pick_export_path(&mut self, kind: &str, ext: &str) -> Option<PathBuf> {
+    fn pick_export_path(&mut self, kind: &str, ext: &str, what: &str) -> Option<PathBuf> {
         let mut dialog = rfd::FileDialog::new()
             .set_title(format!("Export {kind}"))
             .add_filter(kind, &[ext])
-            .set_file_name(self.export_file_name(ext));
+            .set_file_name(self.export_file_name(what, ext));
         if let Some(dir) = &self.settings.export_dir {
             dialog = dialog.set_directory(dir);
         }
@@ -214,7 +280,7 @@ impl App {
     }
 
     fn export_text(&mut self, kind: &str, ext: &str, what: &'static str) {
-        let Some(path) = self.pick_export_path(kind, ext) else {
+        let Some(path) = self.pick_export_path(kind, ext, what) else {
             return;
         };
         let snap = self.snapshot.clone();
@@ -245,7 +311,7 @@ impl App {
             self.toast("A pcapng export is already in progress.", false);
             return;
         }
-        let Some(path) = self.pick_export_path("pcapng capture", "pcapng") else {
+        let Some(path) = self.pick_export_path("pcapng capture", "pcapng", "packets") else {
             return;
         };
         let (tx, rx) = sync_channel(1);
@@ -431,7 +497,8 @@ impl App {
         }
         if !self.elevated {
             self.toast(
-                "Capturing needs administrator rights. Use Relaunch as administrator.",
+                "Capturing needs administrator rights. Click Relaunch as administrator; your \
+                 choice carries over.",
                 true,
             );
             return false;
@@ -450,14 +517,62 @@ impl App {
                 true
             }
             Err(e) => {
-                let msg = format!(
-                    "Could not start ETW capture: {e}. If a previous run crashed, run \
-                     `logman stop BeaconTap-Kernel -ets` and `logman stop BeaconTap-Control -ets`."
-                );
+                let msg = format!("Could not start the capture: {e}");
                 self.send(Command::CaptureState(CaptureState::Failed(msg.clone())));
                 self.toast(msg, true);
                 false
             }
+        }
+    }
+
+    /// Start listening again for the target that is already on screen, and catch up on what
+    /// happened in between.
+    fn resume_capture(&mut self) {
+        if !self.ensure_capture() || self.snapshot.target.is_none() {
+            return;
+        }
+        match process_list::list() {
+            Ok(list) => {
+                let connections = match connections::list() {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        log::warn!("connection table: {e}");
+                        None
+                    }
+                };
+                self.send(Command::Resync {
+                    processes: list.iter().map(Into::into).collect(),
+                    connections,
+                });
+            }
+            Err(e) => self.toast(
+                format!("Could not list processes, so ones that exited meanwhile still look alive: {e}"),
+                true,
+            ),
+        }
+    }
+
+    /// Notice sessions that something else has stopped. Without this the window would go on
+    /// saying "capturing" while nothing arrives.
+    fn check_sessions(&mut self) {
+        let Some(c) = &mut self.capture else { return };
+        if let Some(name) = c.dead_session() {
+            if let Some(h) = self.capture.take() {
+                h.stop();
+            }
+            let msg = format!(
+                "Something else stopped the {name} session, so nothing more was arriving. \
+                 Retry picks up from here."
+            );
+            self.send(Command::CaptureState(CaptureState::Failed(msg.clone())));
+            self.toast(msg, true);
+        } else if c.packets_died() {
+            c.stop_packets();
+            self.toast(
+                "Something else stopped the packet session. Click Packets to start it again.",
+                true,
+            );
+            self.packets_wanted = false;
         }
     }
 
@@ -484,6 +599,8 @@ impl App {
     }
 
     fn toggle_packets(&mut self) {
+        // From here on it is the user's choice, not the command line's.
+        self.cli.packets = false;
         let on = self.capture.as_ref().map(|c| c.packets_on()).unwrap_or(false);
         if on {
             if let Some(c) = self.capture.as_mut() {
@@ -511,30 +628,51 @@ impl App {
 
     fn handle_picker_action(&mut self, action: PickerAction) {
         self.send(Command::FollowSameName(self.picker.follow_same_name));
+        if !self.ensure_capture() {
+            self.pending = Some(action);
+            return;
+        }
+        self.pending = None;
         match action {
-            PickerAction::Attach(entry, all) => {
-                if !self.ensure_capture() {
+            PickerAction::Attach(entry) => {
+                // Not the picker's list: that is as old as the picker, and children started
+                // since would be missed.
+                let all = match process_list::list() {
+                    Ok(l) => l,
+                    Err(e) => {
+                        self.toast(format!("Could not list processes: {e}"), true);
+                        return;
+                    }
+                };
+                let same = |e: &process_list::ProcessEntry| {
+                    e.pid == entry.pid && e.create_time == entry.create_time
+                };
+                if !all.iter().any(same) {
+                    self.toast(
+                        format!("{} ({}) is no longer running.", entry.name, entry.pid),
+                        true,
+                    );
                     return;
                 }
+                let connections = connections::list().unwrap_or_else(|e| {
+                    log::warn!("connection table: {e}");
+                    Vec::new()
+                });
                 self.selected = None;
+                self.flows.selected_flow = None;
                 self.launched = None;
-                let processes = all.iter().map(Into::into).collect();
                 self.send(Command::Attach {
                     root_pid: entry.pid,
-                    processes,
+                    processes: all.iter().map(Into::into).collect(),
+                    connections,
                 });
                 self.toast(format!("Watching {} ({})", entry.name, entry.pid), false);
             }
             PickerAction::Launch(form) => {
-                if !self.ensure_capture() {
-                    return;
-                }
                 let opts = LaunchOptions {
                     exe: form.exe.clone().into(),
                     args: form.args.clone(),
-                    cwd: std::path::Path::new(&form.exe)
-                        .parent()
-                        .map(|p| p.to_path_buf()),
+                    cwd: None,
                     hold: form.hold,
                     deelevate: if form.elevated {
                         Deelevation::None
@@ -545,6 +683,7 @@ impl App {
                 match launch(&opts) {
                     Ok(mut l) => {
                         self.selected = None;
+                        self.flows.selected_flow = None;
                         self.send(Command::Launch {
                             pid: l.pid,
                             create_time: l.create_time,
@@ -597,10 +736,10 @@ impl App {
             self.packets_wanted = true;
         }
         if let Some(pid) = s.attach {
-            match crate::capture::process_list::list() {
+            match process_list::list() {
                 Ok(list) => {
-                    if let Some(entry) = list.iter().find(|e| e.pid == pid).cloned() {
-                        self.handle_picker_action(PickerAction::Attach(entry, list));
+                    if let Some(entry) = list.into_iter().find(|e| e.pid == pid) {
+                        self.handle_picker_action(PickerAction::Attach(entry));
                     } else {
                         self.toast(format!("PID {pid} is no longer running."), true);
                         self.picker.open();
@@ -608,33 +747,20 @@ impl App {
                 }
                 Err(e) => self.toast(format!("Could not list processes: {e}"), true),
             }
-        } else if let Some((exe, args)) = s.launch {
-            self.handle_picker_action(PickerAction::Launch(super::picker::LaunchForm {
-                exe,
-                args,
-                hold: false,
-                elevated: false,
-            }));
+        } else if let Some(form) = s.launch {
+            self.handle_picker_action(PickerAction::Launch(form));
         } else {
             self.picker.open();
         }
     }
 
     fn relaunch_elevated(&mut self) {
-        let mut args = Vec::new();
-        if let Some(t) = &self.snapshot.target {
-            // Best effort: carry the current target over as --attach.
-            if let Some(pid) = t
-                .rsplit('(')
-                .next()
-                .and_then(|s| s.trim_end_matches(')').parse::<u32>().ok())
-            {
-                args.push("--attach".to_string());
-                args.push(pid.to_string());
-            }
-        }
+        let args = relaunch_args(self.pending.as_ref(), &self.cli);
         match elevation::relaunch_elevated(&args) {
-            Ok(()) => std::process::exit(0),
+            Ok(()) => {
+                self.save_settings();
+                std::process::exit(0)
+            }
             Err(e) => self.toast(format!("Relaunch failed: {e}"), true),
         }
     }
@@ -659,6 +785,7 @@ impl App {
             self.packets_per_sec = (pkts.saturating_sub(self.last_packets)) as f64 / dt;
             self.last_packets = pkts;
             self.last_rate_check = now;
+            self.check_sessions();
         }
     }
 
@@ -693,7 +820,7 @@ impl App {
                         .on_hover_text("Listen again for the same target.")
                         .clicked()
                 {
-                    self.ensure_capture();
+                    self.resume_capture();
                 }
                 let packets_on = self
                     .capture
@@ -799,7 +926,10 @@ impl App {
                         ui.label(RichText::new("Capture is not running.").strong());
                         ui.label(&msg);
                         if ui.button("Retry").clicked() {
-                            self.ensure_capture();
+                            match self.pending.take() {
+                                Some(action) => self.handle_picker_action(action),
+                                None => self.resume_capture(),
+                            }
                         }
                         if ui.button("Copy message").clicked() {
                             ui.ctx().copy_text(msg.clone());
@@ -910,11 +1040,12 @@ impl App {
                         ))
                         .on_hover_text(format!(
                             "Frames seen {}, matched to tracked flows {}, waiting for a flow {}, \
-                             expired unmatched {}, evicted from the store {}, not TCP/UDP {}, \
-                             Wi-Fi frames not readable {}",
+                             other programs' {}, expired unmatched {}, evicted from the store {}, \
+                             not TCP/UDP {}, Wi-Fi frames not readable {}",
                             fmt_count(c.packet_stats.seen()),
                             fmt_count(st.packets_matched),
                             fmt_count(st.packets_parked as u64),
+                            fmt_count(st.packets_foreign),
                             fmt_count(st.packets_expired),
                             fmt_count(st.packets_evicted),
                             fmt_count(c.packet_stats.unparsed()),
@@ -1117,7 +1248,6 @@ impl App {
             (
                 "State",
                 match f.state {
-                    FlowState::Connecting => "connecting",
                     FlowState::Established => "open",
                     FlowState::Closed => "closed",
                     FlowState::Datagram => "datagram (UDP, no connection)",
@@ -1143,6 +1273,12 @@ impl App {
                 ),
             ),
         ];
+        if f.pre_existing {
+            lines.push((
+                "Opened",
+                "before the capture started, so earlier data is not counted".into(),
+            ));
+        }
         if f.inbound {
             lines.push(("Direction", "inbound: this end accepted the connection".into()));
         }
@@ -1316,10 +1452,58 @@ impl eframe::App for App {
         if let Some(h) = self.capture.take() {
             h.stop();
         }
-        let s = self.current_settings();
-        match settings::save(&s) {
-            Ok(p) => log::info!("settings saved to {}", p.display()),
-            Err(e) => log::warn!("settings not saved: {e}"),
-        }
+        // Ends a target that is still on hold; see `Launched`.
+        self.launched = None;
+        self.save_settings();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relaunch_carries_the_choice_and_the_switches() {
+        let none = StartupAction::default();
+        assert!(relaunch_args(None, &none).is_empty());
+
+        let entry = process_list::ProcessEntry {
+            pid: 1234,
+            parent_pid: 1,
+            name: "a.exe".into(),
+            image_path: None,
+            cmdline: None,
+            create_time: None,
+            session_id: None,
+        };
+        let cli = StartupAction {
+            packets: true,
+            follow_same_name: true,
+            log: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            relaunch_args(Some(&PickerAction::Attach(entry)), &cli),
+            ["--attach", "1234", "--packets", "--follow-name", "--log"]
+        );
+
+        let form = LaunchForm {
+            exe: "tool.exe".into(),
+            args: "--url \"a b\"".into(),
+            hold: true,
+            elevated: true,
+        };
+        let here = std::env::current_dir().unwrap().join("tool.exe");
+        assert_eq!(
+            relaunch_args(Some(&PickerAction::Launch(form)), &none),
+            [
+                "--launch",
+                here.to_str().unwrap(),
+                "--args",
+                "--url \"a b\"",
+                "--hold",
+                "--as-admin"
+            ]
+        );
     }
 }

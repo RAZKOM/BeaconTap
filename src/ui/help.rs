@@ -45,6 +45,9 @@ Lists every program on the PC right now. Type part of a name to find it. A brows
 many times, once per tab or helper; pick the one whose command line is shortest, and the \
 others are picked up as its children.
 
+Connections it already has open are listed straight away. Their byte counts start when you \
+start watching.
+
 ## Launch & watch
 
 Starts the program for you, which is the only way to catch its very first connection. \
@@ -92,11 +95,12 @@ DNS.
 from; see \"Names and where they come from\". A blue DNS tag marks a connection to an encrypted DNS \
 resolver.
 
-• State: connecting, established or closed; datagram for UDP.
+• State: open or closed. UDP has no connection to open, so it says datagram until the process \
+exits.
 
 • Up, Down, Total: bytes sent and received, as the Windows kernel counted them at the socket.
 
-• Last, First: how long ago the connection was last and first seen.
+• Last: how long ago the connection last moved data. First: the time it was first seen.
 
 Click a column header to sort. Type in the search box to keep only rows that mention the \
 text, in any column.
@@ -143,7 +147,8 @@ connection. This is the most reliable kind. It needs the packet layer.
 use for most large sites. It also needs the packet layer.
 
 • sni (ech, real name hidden): the connection used Encrypted Client Hello. The real name is \
-hidden by design; the shown name is the public front, often a content network.
+hidden by design; the shown name is the public front, such as cloudflare-ech.com. BeaconTap \
+knows these fronts by name. One it does not know is shown as a plain sni.
 
 No name at all means none of the above happened: the address came from a list inside the \
 program, from a lookup BeaconTap did not see, or through an encrypted resolver.
@@ -189,7 +194,8 @@ Turn it on before the interesting connection starts. A name is only in the first
 Without them BeaconTap can show the process list but cannot capture anything.
 
 Click \"Relaunch as administrator\" in the yellow bar. Windows asks for consent, this window \
-closes and a new one opens with the same settings.
+closes and a new one opens with the same settings. If you had already chosen a program, the new \
+window starts with it.
 
 A program launched from BeaconTap does not get those rights unless you tick the option in the \
 launch form. It starts with the desktop's normal rights.",
@@ -240,8 +246,9 @@ still right, since they come from the kernel, but some names may be missing.
 
 ## A red bar says the capture is not running
 
-The capture failed to start, and the bar says why. \"Copy message\" puts the text on the \
-clipboard. The usual cause is missing administrator rights.",
+The capture failed to start or was cut off, and the bar says why. Usually another BeaconTap \
+is already capturing, or some tool stopped the event session. \"Retry\" picks up where it left \
+off, and \"Copy message\" puts the text on the clipboard.",
     },
     Topic {
         title: "Glossary",

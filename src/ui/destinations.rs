@@ -6,6 +6,7 @@ use crate::model::destinations::{aggregate, Destination};
 use crate::model::{now, ProcessKey, Snapshot};
 use egui::{Color32, RichText, Ui};
 use egui_extras::{Column, TableBuilder};
+use std::rc::Rc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Sort {
@@ -28,7 +29,7 @@ struct Cache {
     rollup: bool,
     selected: Option<ProcessKey>,
     show_loopback: bool,
-    rows: Vec<Destination>,
+    rows: Rc<Vec<Destination>>,
     total_groups: usize,
 }
 
@@ -123,7 +124,7 @@ impl DestinationsView {
             rollup: self.rollup,
             selected,
             show_loopback,
-            rows,
+            rows: Rc::new(rows),
             total_groups,
         });
     }
@@ -183,7 +184,7 @@ impl DestinationsView {
         }
         let (rows, total_groups) = match &self.cache {
             Some(c) => (c.rows.clone(), c.total_groups),
-            None => (Vec::new(), 0),
+            None => (Rc::default(), 0),
         };
         ui.horizontal(|ui| {
             ui.weak(format!("{} of {} destinations", rows.len(), total_groups));

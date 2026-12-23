@@ -3,21 +3,27 @@
 //! written files to stdout, one per line, and the exit code says what went wrong.
 
 use crate::capture::launch::{launch, Deelevation, LaunchOptions};
-use crate::capture::{elevation, process_list, CaptureHandle};
+use crate::capture::{connections, elevation, process_list, CaptureHandle};
 use crate::export;
 use crate::model::runner::{spawn_engine, Shared};
 use crate::model::{
     now, CaptureState, Command, EngineInput, PacketDump, RawPacket, Request, Snapshot,
 };
 use crate::ui::app::{EVENT_CHANNEL_DEPTH, PACKET_CHANNEL_DEPTH};
-use std::path::{Path, PathBuf};
+use crate::ui::picker::LaunchForm;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use windows::core::BOOL;
+use windows::Win32::System::Console::{
+    SetConsoleCtrlHandler, CTRL_BREAK_EVENT, CTRL_C_EVENT,
+};
 
 pub struct HeadlessOptions {
     pub attach: Option<u32>,
-    pub launch: Option<(String, String)>,
+    pub launch: Option<LaunchForm>,
     pub packets: bool,
     pub out: PathBuf,
     pub duration: Option<Duration>,
@@ -38,6 +44,19 @@ const NEVER_LIVE_LIMIT: Duration = Duration::from_secs(20);
 const DRAIN: Duration = Duration::from_millis(1500);
 const POLL: Duration = Duration::from_millis(250);
 const DUMP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Set by Ctrl+C: finish early, but finish.
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+/// The first Ctrl+C ends the capture and lets the exports be written; a second one is left to
+/// Windows, which ends the process. Closing the console window gives a few seconds, so use them.
+unsafe extern "system" fn on_ctrl(kind: u32) -> BOOL {
+    let first = !INTERRUPTED.swap(true, Ordering::SeqCst);
+    if first && kind != CTRL_C_EVENT && kind != CTRL_BREAK_EVENT {
+        std::thread::sleep(Duration::from_secs(5));
+    }
+    first.into()
+}
 
 /// Stop when the time is up, or when the tree has been alive and is now empty. Before
 /// anything was alive, do not wait forever on a target that never registered.
@@ -140,6 +159,11 @@ pub fn run(opts: HeadlessOptions) -> i32 {
         eprintln!("packet layer on");
     }
 
+    // Safety: the handler is a plain function that only touches an atomic.
+    if let Err(e) = unsafe { SetConsoleCtrlHandler(Some(on_ctrl), true) } {
+        eprintln!("note: Ctrl+C will end the run without writing anything: {e}");
+    }
+
     // The target. Launched handles stay open until the end so the PID cannot be reused.
     let mut _launched = None;
     if let Some(pid) = opts.attach {
@@ -158,20 +182,29 @@ pub fn run(opts: HeadlessOptions) -> i32 {
         };
         eprintln!("watching {} ({pid})", entry.name);
         let processes = list.iter().map(Into::into).collect();
+        let connections = connections::list().unwrap_or_else(|e| {
+            eprintln!("note: connections that are already open will show up late: {e}");
+            Vec::new()
+        });
         send(
             &tx,
             Command::Attach {
                 root_pid: pid,
                 processes,
+                connections,
             },
         );
-    } else if let Some((exe, args)) = &opts.launch {
+    } else if let Some(form) = &opts.launch {
         let lo = LaunchOptions {
-            exe: exe.into(),
-            args: args.clone(),
-            cwd: Path::new(exe).parent().map(|p| p.to_path_buf()),
+            exe: form.exe.clone().into(),
+            args: form.args.clone(),
+            cwd: None,
             hold: false,
-            deelevate: Deelevation::DEFAULT,
+            deelevate: if form.elevated {
+                Deelevation::None
+            } else {
+                Deelevation::DEFAULT
+            },
         };
         match launch(&lo) {
             Ok(mut l) => {
@@ -207,12 +240,22 @@ pub fn run(opts: HeadlessOptions) -> i32 {
     // Wait for the tree to end or the clock to run out.
     let started = Instant::now();
     let mut seen_live = false;
+    let mut exit = EXIT_OK;
     loop {
         std::thread::sleep(POLL);
         let snap = latest(&shared);
         let live = snap.stats.processes_live_tracked;
         seen_live |= live > 0;
         if should_stop(started.elapsed(), opts.duration, live, seen_live) {
+            break;
+        }
+        if INTERRUPTED.load(Ordering::SeqCst) {
+            eprintln!("interrupted; writing what was captured");
+            break;
+        }
+        if let Some(name) = capture.dead_session() {
+            eprintln!("headless: something else stopped {name}; writing what was captured");
+            exit = EXIT_CAPTURE;
             break;
         }
     }
@@ -258,7 +301,7 @@ pub fn run(opts: HeadlessOptions) -> i32 {
             for w in files {
                 println!("{}", w.path.display());
             }
-            EXIT_OK
+            exit
         }
         Err(e) => {
             eprintln!("headless: {e}");
@@ -270,6 +313,15 @@ pub fn run(opts: HeadlessOptions) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_ctrl_c_is_ours_and_the_second_is_not() {
+        // Safety: called the way Windows would.
+        let press = || unsafe { on_ctrl(CTRL_C_EVENT) }.as_bool();
+        assert!(press(), "handled: the capture winds down");
+        assert!(INTERRUPTED.load(Ordering::SeqCst));
+        assert!(!press(), "not handled: Windows ends the process");
+    }
 
     #[test]
     fn stop_rules() {

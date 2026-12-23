@@ -14,7 +14,7 @@ It's a single native exe written in Rust. No installer, no telemetry, and it nev
 
 The left pane is the live process tree, built from kernel events, so short-lived helpers show up too, command lines included. The right side has three tabs:
 
-- **Connections**: every TCP and UDP flow from the tree, with the remote host, state, bytes each way, and first/last seen. Click a row for the full details.
+- **Connections**: every TCP and UDP flow from the tree, with the remote host, state, bytes each way, and first/last seen. TCP connections a running program already had open are listed too. Click a row for the full details.
 - **Destinations**: the same flows grouped by site, optionally rolled up by domain, so you can see at a glance that a "simple" app talks to eleven different companies.
 - **Timeline**: bytes per second for the whole tree and each process.
 
@@ -52,13 +52,15 @@ target\release\beacontap.exe
 ```
 beacontap                       open the picker
 beacontap --attach <pid>        watch a running process
-beacontap --launch <exe> [--args "<args>"]
+beacontap --launch <exe> [--args "<args>"] [--hold] [--as-admin]
 beacontap --packets             with either of the above: packet layer on from the start
 beacontap --follow-name         also follow new processes named like a tracked one
 beacontap --headless            no window; see below
 beacontap --spike [seconds]     headless ETW checks, from an administrator prompt
 beacontap --log                 verbose logging to stderr
 ```
+
+`--hold` keeps a launched program paused until you click Resume, and `--as-admin` gives it BeaconTap's rights instead of yours. Switches count for that run only; they don't change your saved settings.
 
 `--follow-name` is for programs whose helpers are started by a service or broker rather than by the program itself, so they'd never show up as children.
 
@@ -71,13 +73,13 @@ beacontap --headless --packets --launch "C:\path\to\program.exe" --out C:\captur
 beacontap --headless --attach 1234 --duration 60 --out C:\captures
 ```
 
-No window opens. It captures until the target's process tree exits (or `--duration` runs out; `--attach` needs one, since a running program may never exit), then writes the JSON, both CSVs and the pcapng to `--out` as `beacontap-<target>-<stamp>.*`. The file paths go to stdout and everything else to stderr.
+No window opens. It captures until the target's process tree exits (or `--duration` runs out; `--attach` needs one, since a running program may never exit), then writes the JSON, both CSVs and the pcapng to `--out` as `beacontap-<target>-<stamp>.*`. The file paths go to stdout and everything else to stderr. Ctrl+C stops early and still writes the files; press it twice to quit without them.
 
-Exit codes: 0 ok, 2 bad arguments, 3 not admin, 4 capture failed, 5 couldn't write, 6 target not found or didn't start.
+Exit codes: 0 ok, 2 bad arguments, 3 not admin, 4 capture failed or was cut off (whatever was captured is still written), 5 couldn't write, 6 target not found or didn't start.
 
 ## Exports
 
-- **Connections CSV**: one row per flow, including loopback (with a `loopback` column), with process, addresses and ports, name and where it came from, state, socket bytes, wire bytes and packet counts (zero without the packet layer), and timestamps in ISO 8601 UTC.
+- **Connections CSV**: one row per flow, including loopback (with a `loopback` column), with process, addresses and ports, name and where it came from, state, socket bytes, wire bytes and packet counts (zero without the packet layer), timestamps in ISO 8601 UTC, and whether it was already open when the capture began.
 - **Destinations CSV**: one row per name or address, with the processes and addresses behind it separated by `;`.
 - **Session JSON**: metadata, counters, every process with its command line, every flow and every destination.
 - **pcapng**: the frames that matched a tracked flow, keeping the newest 64 MB, with one interface per adapter and a comment on each packet.
@@ -94,6 +96,8 @@ Some of these are Windows, some are me not having got to them yet.
 - A connection that never completes (nothing listening, port closed) doesn't show up. Windows only reports a connect once it's established.
 - Windows loopback traffic isn't on any adapter, so loopback flows never get wire bytes or packets.
 - The packet layer can't read protected Wi-Fi frames, and a QUIC connection that started before you turned the packet layer on stays unnamed.
+- Sites that hide their name with Encrypted Client Hello show the public front instead, or the DNS name if there was one. BeaconTap recognises Cloudflare's front; any other looks like an ordinary name.
+- One capture at a time per machine. A second BeaconTap says so instead of cutting off the first.
 - No HTTPS decryption and no blocking yet. [docs/DESIGN.md](docs/DESIGN.md) covers how they'd fit.
 - If BeaconTap crashes, its ETW sessions can outlive it. The next launch cleans them up, or you can run `logman stop BeaconTap-Kernel -ets` (plus `BeaconTap-Control` and `BeaconTap-Packets`) yourself.
 

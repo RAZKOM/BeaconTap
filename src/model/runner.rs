@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 /// How often a changed engine state is published as a new snapshot.
 pub const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(50);
+/// A snapshot copies every flow. When there are so many that it takes a while, wait this many
+/// times as long before the next one, so publishing never eats more than a tenth of the thread.
+const SNAPSHOT_BACKOFF: u32 = 9;
 
 /// The latest snapshot, swapped in whole so readers never block the engine for long.
 pub type Shared = Arc<Mutex<Arc<Snapshot>>>;
@@ -27,6 +30,7 @@ pub fn spawn_engine(
             let mut engine = Engine::new();
             let mut last_publish = Instant::now();
             let mut last_event = Instant::now();
+            let mut interval = SNAPSHOT_INTERVAL;
             loop {
                 match rx.recv_timeout(SNAPSHOT_INTERVAL) {
                     Ok(input) => {
@@ -61,8 +65,10 @@ pub fn spawn_engine(
                     // parked events instead.
                     engine.expire_parked(now());
                 }
-                if engine.is_dirty() && last_publish.elapsed() >= SNAPSHOT_INTERVAL {
+                if engine.is_dirty() && last_publish.elapsed() >= interval {
+                    let began = Instant::now();
                     let snap = Arc::new(engine.snapshot());
+                    interval = SNAPSHOT_INTERVAL.max(began.elapsed() * SNAPSHOT_BACKOFF);
                     if let Ok(mut g) = shared.lock() {
                         *g = snap;
                     }

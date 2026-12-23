@@ -271,6 +271,25 @@ Also fixed: "stopped stale ETW session" was logged for sessions that did not exi
 - `capture/adapters.rs`: `GetIfTable2` once per export, `InterfaceIndex -> "Alias (Description)"`; the NDIS provider's `MiniportIfIndex` is that same index. The pcapng `if_name` carries it; unknown indices stay `if<idx>`. The map is passed into the writer so the model and the writer stay free of Win32.
 - `model/doh.rs`: a static list of the public encrypted resolvers (addresses, per-user prefixes for NextDNS and Control D, host-name suffixes) and the rule: port 853 is DNS over TLS (TCP) or QUIC (UDP) whoever the host; port 443 counts only for a listed address or name, since 443 is everything. Pure function over a `Flow`, called by the table, the details panel, the JSON export and the status bar (cached per snapshot generation). No engine state, so the list can grow without touching the model.
 
+### Review pass (2026-12-23)
+
+Found by reading the code against this document; each fix has a test unless noted.
+
+- Flow identity: `flow_index` is keyed by owner and `FlowKey`, and a second map by address alone serves the packets, which carry no PID. Keyed by address only, both ends of a loopback connection inside the tree collapsed into one "direction-swapped" flow, and two processes on one multicast port shared the first one's counters. The swapped lookup is skipped when both ends are this machine.
+- Encrypted Client Hello: Chromium and Firefox put a dummy ECH extension in every ClientHello (GREASE, checked against Brave), so the extension alone says nothing. A name counts as hidden only when the outer name is a known front (`wire::ECH_FRONTS`) or absent. Before, every browser connection was labelled "real name hidden" and ranked below a machine-wide DNS guess.
+- Packet parking: a parked pair is a `VecDeque` (it was a `Vec` popped from the front, 238 µs a frame with a full lot, now about 1), and pairs whose socket events belong to an untracked process are dropped on sight for 10 s after the last event, so an unrelated download no longer evicts the handshakes that wait for their flow. A SYN or a Disconnect lifts it.
+- The pcapng is sorted by timestamp; parked frames used to land after later ones.
+- `Command::Attach` carries the open TCP connections from `GetExtendedTcpTable` (`capture/connections.rs`), as section 3 always said. They are marked `pre_existing`; inbound is inferred from the process also listening on that port. UDP has no table of peers.
+- `Command::Resync` after a pause: closes what exited, adds new children, and closes or adds connections to match the table. Attach takes its own process list instead of the picker's, which could be minutes old.
+- `Command::Launch` keeps what is known about the other processes. The rundown only comes when a session starts, so a second launch in one capture parked the whole machine's traffic as unattributed. Untracked processes are dropped from the model when they exit.
+- States: the kernel logs a connect once it is established, so "connecting" is gone. UDP flows close with their process.
+- Sessions: a named mutex (`Global\BeaconTap-Capture`) keeps a second instance from stopping the first one's sessions as stale. A session that ends without us is noticed within a second and shown as a failed capture. The control session's loss count is asked from Windows by name, because the crate's own counter reads a field Windows does not fill in. Only the mutex is tested; the rest needs elevation.
+- Relaunch as administrator passes on the chosen target. Command-line switches no longer end up in the saved settings.
+- A target on hold is ended if BeaconTap closes or moves on without resuming it; nothing else could resume it.
+- Headless: the first Ctrl+C finishes the run and writes the files.
+- The exe stays a console program so that headless runs can print and be waited for; the window lets go of its console when nobody else is attached to it.
+- Snapshots back off to at most a tenth of the engine thread's time when there are very many flows. The encrypted-DNS check looks at the port first (36 ms to 1 ms for 10 000 flows).
+
 ## 12. Roadmap after v1
 
 In rough order of value per effort. Nothing here is promised.

@@ -144,6 +144,29 @@ pub fn stop_by_name(name: &str) -> Result<bool, CaptureError> {
     }
 }
 
+/// How many events and buffers a session has lost so far. `Ok(None)` when it is not running.
+pub fn lost_by_name(name: &str) -> Result<Option<u64>, CaptureError> {
+    let name_w = wide(name);
+    let mut q = PropsBuf::new(&name_w);
+    // Safety: query only writes statistics into our buffer; the name is NUL terminated.
+    let status = unsafe {
+        ControlTraceW(
+            CONTROLTRACE_HANDLE::default(),
+            PCWSTR(name_w.as_ptr()),
+            &mut q.props,
+            EVENT_TRACE_CONTROL_QUERY,
+        )
+    };
+    match status {
+        ERROR_SUCCESS => Ok(Some(
+            u64::from(q.props.EventsLost) + u64::from(q.props.RealTimeBuffersLost),
+        )),
+        // ERROR_WMI_INSTANCE_NOT_FOUND
+        WIN32_ERROR(4201) => Ok(None),
+        other => Err(win32(&format!("querying session {name}"), other)),
+    }
+}
+
 impl RawSession {
     /// Start the session and a consumer thread. Needs an elevated token.
     pub fn start(cfg: RawSessionConfig, callback: RawCallback) -> Result<Self, CaptureError> {
@@ -273,6 +296,12 @@ impl RawSession {
             lost_cache: Mutex::new((Instant::now() - Duration::from_secs(5), 0)),
             stopped: false,
         })
+    }
+
+    /// False once the consumer thread has returned, which without [`RawSession::stop`] means
+    /// something else stopped the session.
+    pub fn is_running(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 
     /// Events delivered to the callback.

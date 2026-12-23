@@ -35,6 +35,11 @@ const RECENT_EXIT_PRUNE_AT: usize = 256;
 pub const PACKET_PARK_NS: i64 = 3_000_000_000;
 const PACKET_PARK_MAX: usize = 20_000;
 const PACKET_PARK_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// Frames of a connection some other program owns are dropped on sight for this long after its
+/// last socket event. Without that, one unrelated download fills the parking lot and pushes out
+/// the handshakes of the connections we do want.
+const FOREIGN_TTL_NS: i64 = 10_000_000_000;
+const FOREIGN_MAX: usize = 50_000;
 /// A ClientHello larger than this is not one.
 const HELLO_MAX: usize = 16 * 1024;
 
@@ -51,6 +56,16 @@ fn pair_key(proto: Proto, x: SocketAddr, y: SocketAddr) -> PairKey {
         PairKey { proto, a: x, b: y }
     } else {
         PairKey { proto, a: y, b: x }
+    }
+}
+
+/// The hint a ClientHello gives. `wrap` is the kind for a name said in the clear.
+fn hello_hint(hello: wire::ClientHello, wrap: fn(Arc<str>) -> NameHint) -> NameHint {
+    let hidden = hello.hides_name();
+    match hello.sni.map(Arc::from) {
+        sni if hidden => NameHint::Ech(sni),
+        Some(name) => wrap(name),
+        None => NameHint::None,
     }
 }
 
@@ -99,8 +114,12 @@ pub struct Engine {
     /// PIDs registered by the launcher whose Start event is still expected.
     expected: HashSet<u32>,
     flows: Vec<Flow>,
-    /// Latest flow for each key. Older incarnations of the same key stay in `flows`.
-    flow_index: HashMap<FlowKey, FlowId>,
+    /// Latest flow for each owner and key. Older incarnations stay in `flows`. The owner is
+    /// part of the index because two processes can hold the same addresses at once: both ends
+    /// of a loopback connection, or two programs sharing a multicast port.
+    flow_index: HashMap<(ProcessKey, FlowKey), FlowId>,
+    /// Latest flow for each key whoever owns it, for frames, which carry no PID.
+    flow_by_addr: HashMap<FlowKey, FlowId>,
     flows_by_remote: HashMap<IpAddr, Vec<FlowId>>,
     flows_by_owner: HashMap<ProcessKey, Vec<FlowId>>,
     dns: HashMap<IpAddr, Vec<DnsHint>>,
@@ -113,12 +132,14 @@ pub struct Engine {
     timeline: Timeline,
     store: PacketStore,
     /// Frames whose flow is not known yet, by address pair, each with its serial.
-    packet_park: HashMap<PairKey, Vec<(u64, RawPacket)>>,
+    packet_park: HashMap<PairKey, VecDeque<(u64, RawPacket)>>,
     /// Parking order: (deadline, pair, serial). Expiry walks it from the front.
     packet_park_order: VecDeque<(Timestamp, PairKey, u64)>,
     packet_park_count: usize,
     packet_park_bytes: usize,
     packet_serial: u64,
+    /// Address pairs owned by untracked processes, with the time of their last socket event.
+    foreign: HashMap<PairKey, Timestamp>,
     hello: HashMap<FlowId, HelloState>,
     #[cfg(feature = "quic-sni")]
     quic: HashMap<FlowId, QuicState>,
@@ -148,6 +169,7 @@ impl Engine {
             expected: HashSet::new(),
             flows: Vec::new(),
             flow_index: HashMap::new(),
+            flow_by_addr: HashMap::new(),
             flows_by_remote: HashMap::new(),
             flows_by_owner: HashMap::new(),
             dns: HashMap::new(),
@@ -162,6 +184,7 @@ impl Engine {
             packet_park_count: 0,
             packet_park_bytes: 0,
             packet_serial: 0,
+            foreign: HashMap::new(),
             hello: HashMap::new(),
             #[cfg(feature = "quic-sni")]
             quic: HashMap::new(),
@@ -185,9 +208,11 @@ impl Engine {
         }
     }
 
-    /// Copy of the packet store with each flow's owner and name, for pcapng export.
+    /// Copy of the packet store with each flow's owner and name, for pcapng export. In capture
+    /// order: the store itself has parked frames after ones that were captured later.
     pub fn packet_dump(&self) -> PacketDump {
-        let packets: Vec<StoredPacket> = self.store.iter().cloned().collect();
+        let mut packets: Vec<StoredPacket> = self.store.iter().cloned().collect();
+        packets.sort_by_key(|p| p.ts);
         let mut flows: HashMap<FlowId, FlowAnnot> = HashMap::new();
         for p in &packets {
             if flows.contains_key(&p.flow) {
@@ -248,7 +273,12 @@ impl Engine {
             Command::Attach {
                 root_pid,
                 processes,
-            } => self.attach(root_pid, processes),
+                connections,
+            } => self.attach(root_pid, &processes, &connections),
+            Command::Resync {
+                processes,
+                connections,
+            } => self.resync(&processes, connections.as_deref()),
             Command::Launch {
                 pid,
                 create_time,
@@ -275,6 +305,7 @@ impl Engine {
         self.expected.clear();
         self.flows.clear();
         self.flow_index.clear();
+        self.flow_by_addr.clear();
         self.flows_by_remote.clear();
         self.flows_by_owner.clear();
         self.parked.clear();
@@ -286,6 +317,7 @@ impl Engine {
         self.packet_park_order.clear();
         self.packet_park_count = 0;
         self.packet_park_bytes = 0;
+        self.foreign.clear();
         self.hello.clear();
         #[cfg(feature = "quic-sni")]
         self.quic.clear();
@@ -466,12 +498,17 @@ impl Engine {
     }
 
     fn close(&mut self, key: ProcessKey, ts: Timestamp, exit_code: Option<u32>) {
-        if let Some(node) = self.procs.get_mut(&key) {
-            node.exited = Some(ts);
-            node.exit_code = exit_code;
-            if node.tracked {
-                self.dirty = true;
+        let tracked = self.is_tracked(key);
+        if tracked {
+            if let Some(node) = self.procs.get_mut(&key) {
+                node.exited = Some(ts);
+                node.exit_code = exit_code;
             }
+            self.dirty = true;
+        } else {
+            // Nothing shows it and nothing can descend from it any more. Its late events are
+            // still recognised as untracked through `recent_exit`.
+            self.procs.remove(&key);
         }
         if self.live_by_pid.get(&key.pid) == Some(&key) {
             self.live_by_pid.remove(&key.pid);
@@ -482,7 +519,7 @@ impl Engine {
         if let Some(ids) = self.flows_by_owner.get(&key) {
             for &id in ids {
                 let f = &mut self.flows[id as usize];
-                if matches!(f.state, FlowState::Connecting | FlowState::Established) {
+                if f.state != FlowState::Closed {
                     f.state = FlowState::Closed;
                     f.last_seen = f.last_seen.max(ts);
                     self.dirty = true;
@@ -547,6 +584,10 @@ impl Engine {
         };
         if !self.is_tracked(owner) {
             self.stats.ignored_untracked += 1;
+            if self.stats.packets_seen > 0 {
+                let pair = pair_key(proto, normalize_addr(src), normalize_addr(dst));
+                self.note_foreign(pair, ts, op);
+            }
             return;
         }
         let (local, remote) = if op.local_is_src() {
@@ -559,7 +600,7 @@ impl Engine {
             local: normalize_addr(local),
             remote: normalize_addr(remote),
         };
-        let id = match self.find_flow(key, op) {
+        let id = match self.find_flow(owner, key, op) {
             Some(id) => id,
             None => {
                 if op == NetOp::Disconnect {
@@ -580,23 +621,16 @@ impl Engine {
             NetOp::Send => {
                 flow.up.bytes += u64::from(size);
                 flow.up.events += 1;
-                if flow.state == FlowState::Connecting {
-                    flow.state = FlowState::Established;
-                }
             }
             NetOp::Recv => {
                 flow.down.bytes += u64::from(size);
                 flow.down.events += 1;
-                if flow.state == FlowState::Connecting {
-                    flow.state = FlowState::Established;
-                }
             }
-            NetOp::Connect => {}
+            // Seen being opened after all: the connection table was read just after it.
+            NetOp::Connect => flow.pre_existing = false,
             NetOp::Accept => {
                 flow.inbound = true;
-                if flow.state == FlowState::Connecting {
-                    flow.state = FlowState::Established;
-                }
+                flow.pre_existing = false;
             }
             NetOp::Disconnect => flow.state = FlowState::Closed,
         }
@@ -632,11 +666,11 @@ impl Engine {
             local: m.src,
             remote: m.dst,
         };
-        if let Some(&id) = self.flow_index.get(&key) {
+        if let Some(&id) = self.flow_by_addr.get(&key) {
             self.apply_packet(id, p);
             return;
         }
-        if let Some(&id) = self.flow_index.get(&key.swapped()) {
+        if let Some(&id) = self.flow_by_addr.get(&key.swapped()) {
             self.apply_packet(id, p);
             return;
         }
@@ -647,7 +681,42 @@ impl Engine {
                 self.on_dns(p.ts, 0, &name, &addrs);
             }
         }
+        let pair = pair_key(m.proto, m.src, m.dst);
+        if m.tcp_syn {
+            // A new connection on addresses some other program used before. May be ours.
+            self.foreign.remove(&pair);
+        } else if self
+            .foreign
+            .get(&pair)
+            .is_some_and(|seen| p.ts - seen < FOREIGN_TTL_NS)
+        {
+            self.stats.packets_foreign += 1;
+            return;
+        }
         self.park_packet(p);
+    }
+
+    /// Remember that `pair` belongs to a process outside the tree and drop its parked frames.
+    fn note_foreign(&mut self, pair: PairKey, ts: Timestamp, op: NetOp) {
+        if op == NetOp::Disconnect {
+            self.foreign.remove(&pair);
+            return;
+        }
+        if self.foreign.len() >= FOREIGN_MAX && !self.foreign.contains_key(&pair) {
+            self.foreign.retain(|_, seen| ts - *seen < FOREIGN_TTL_NS);
+            if self.foreign.len() >= FOREIGN_MAX {
+                return;
+            }
+        }
+        if self.foreign.insert(pair, ts).is_none() {
+            // Their entries in `packet_park_order` are skipped when they come up.
+            for (_, p) in self.packet_park.remove(&pair).unwrap_or_default() {
+                self.packet_park_bytes -= p.frame.len();
+                self.packet_park_count -= 1;
+                self.stats.packets_foreign += 1;
+            }
+            self.stats.packets_parked = self.packet_park_count;
+        }
     }
 
     fn apply_packet(&mut self, id: FlowId, p: RawPacket) {
@@ -735,12 +804,7 @@ impl Engine {
             }
         };
         *state = HelloState::Done;
-        let hint = match (hello.sni, hello.ech) {
-            (Some(n), false) => NameHint::Sni(n.into()),
-            (Some(n), true) => NameHint::Ech(Some(n.into())),
-            (None, true) => NameHint::Ech(None),
-            (None, false) => NameHint::None,
-        };
+        let hint = hello_hint(hello, NameHint::Sni);
         let f = &mut self.flows[id as usize];
         if hint.rank() > f.name.rank() {
             f.name = hint;
@@ -820,12 +884,7 @@ impl Engine {
             }
         };
         *state = QuicState::Done;
-        let hint = match (hello.sni, hello.ech) {
-            (Some(n), false) => NameHint::Quic(n.into()),
-            (Some(n), true) => NameHint::Ech(Some(n.into())),
-            (None, true) => NameHint::Ech(None),
-            (None, false) => NameHint::None,
-        };
+        let hint = hello_hint(hello, NameHint::Quic);
         let f = &mut self.flows[id as usize];
         if hint.rank() > f.name.rank() {
             f.name = hint;
@@ -850,7 +909,10 @@ impl Engine {
         self.packet_park_count += 1;
         self.packet_park_order
             .push_back((p.ts + PACKET_PARK_NS, pair, serial));
-        self.packet_park.entry(pair).or_default().push((serial, p));
+        self.packet_park
+            .entry(pair)
+            .or_default()
+            .push_back((serial, p));
         self.stats.packets_parked = self.packet_park_count;
     }
 
@@ -868,12 +930,13 @@ impl Engine {
         self.packet_park_order.pop_front();
         let mut emptied = false;
         if let Some(list) = self.packet_park.get_mut(&pair) {
-            if list.first().map(|(s, _)| *s) == Some(serial) {
-                let (_, p) = list.remove(0);
-                self.packet_park_bytes -= p.frame.len();
-                self.packet_park_count -= 1;
-                self.stats.packets_expired += 1;
-                self.stats.packets_parked = self.packet_park_count;
+            if list.front().map(|(s, _)| *s) == Some(serial) {
+                if let Some((_, p)) = list.pop_front() {
+                    self.packet_park_bytes -= p.frame.len();
+                    self.packet_park_count -= 1;
+                    self.stats.packets_expired += 1;
+                    self.stats.packets_parked = self.packet_park_count;
+                }
             }
             emptied = list.is_empty();
         }
@@ -901,19 +964,24 @@ impl Engine {
         &self.store
     }
 
-    /// The flow this event belongs to. Tries the key as computed, then with local and remote
-    /// swapped (counted, so a wrong direction assumption shows up in the status bar).
-    fn find_flow(&mut self, key: FlowKey, op: NetOp) -> Option<FlowId> {
+    /// The owner's flow this event belongs to. Tries the key as computed, then with local and
+    /// remote swapped (counted, so a wrong direction assumption shows up in the status bar).
+    /// When both ends are this machine the swapped key is simply the other end, so it is not
+    /// tried.
+    fn find_flow(&mut self, owner: ProcessKey, key: FlowKey, op: NetOp) -> Option<FlowId> {
         let reusable = |f: &Flow| {
             !(f.state == FlowState::Closed && matches!(op, NetOp::Connect | NetOp::Accept))
         };
-        if let Some(&id) = self.flow_index.get(&key) {
+        if let Some(&id) = self.flow_index.get(&(owner, key)) {
             if reusable(&self.flows[id as usize]) {
                 return Some(id);
             }
             return None;
         }
-        if let Some(&id) = self.flow_index.get(&key.swapped()) {
+        if is_loopback(key.remote.ip()) || key.local.ip() == key.remote.ip() {
+            return None;
+        }
+        if let Some(&id) = self.flow_index.get(&(owner, key.swapped())) {
             if reusable(&self.flows[id as usize]) {
                 self.stats.direction_swapped += 1;
                 return Some(id);
@@ -934,10 +1002,10 @@ impl Engine {
             return None;
         }
         let id = self.flows.len() as FlowId;
-        let state = match (key.proto, op) {
-            (Proto::Udp, _) => FlowState::Datagram,
-            (Proto::Tcp, NetOp::Connect) => FlowState::Connecting,
-            (Proto::Tcp, _) => FlowState::Established,
+        // The kernel logs a connect once it is established, so a TCP flow is born open.
+        let state = match key.proto {
+            Proto::Udp => FlowState::Datagram,
+            Proto::Tcp => FlowState::Established,
         };
         let loopback = is_loopback(key.remote.ip());
         let name = self.resolve_name(key.remote.ip(), owner);
@@ -953,8 +1021,12 @@ impl Engine {
             last_seen: ts,
             name,
             loopback,
+            pre_existing: false,
         });
-        self.flow_index.insert(key, id);
+        self.flow_index.insert((owner, key), id);
+        self.flow_by_addr.insert(key, id);
+        self.foreign
+            .remove(&pair_key(key.proto, key.local, key.remote));
         self.flows_by_owner.entry(owner).or_default().push(id);
         self.flows_by_remote
             .entry(key.remote.ip())
@@ -1113,12 +1185,77 @@ impl Engine {
 
     // ---- commands ------------------------------------------------------------------------
 
-    fn attach(&mut self, root_pid: u32, processes: Vec<SnapshotProcess>) {
+    fn attach(
+        &mut self,
+        root_pid: u32,
+        processes: &[SnapshotProcess],
+        connections: &[OpenConnection],
+    ) {
         self.reset();
-        let attach_ts = now();
-        // Seed every process so parent links resolve, all untracked for now.
-        for p in &processes {
-            let start = p.create_time.unwrap_or(attach_ts);
+        let ts = now();
+        self.merge_processes(processes, ts);
+        let Some(root) = self.live_by_pid.get(&root_pid).copied() else {
+            log::warn!("attach: pid {root_pid} not in snapshot");
+            return;
+        };
+        if let Some(node) = self.procs.get_mut(&root) {
+            node.tracked = true;
+            node.root = true;
+            node.parent = None;
+            self.target = Some(format!("{} ({})", node.name, node.key.pid));
+        }
+        self.roots.push(root);
+        self.track_descendants();
+        self.seed_connections(connections, ts);
+        self.dirty = true;
+    }
+
+    /// Catch up with the machine after a pause in the capture: the target stays, processes
+    /// that are gone are closed, new children join, and the open connections are what the
+    /// connection table says they are.
+    fn resync(&mut self, processes: &[SnapshotProcess], connections: Option<&[OpenConnection]>) {
+        let ts = now();
+        let present: HashMap<u32, Option<Timestamp>> =
+            processes.iter().map(|p| (p.pid, p.create_time)).collect();
+        let gone: Vec<ProcessKey> = self
+            .live_by_pid
+            .values()
+            .copied()
+            .filter(|k| match present.get(&k.pid) {
+                None => true,
+                Some(None) => false,
+                Some(Some(start)) => (start - k.start).abs() >= MERGE_SLACK_NS,
+            })
+            .collect();
+        for k in gone {
+            self.close(k, ts, None);
+        }
+        self.merge_processes(processes, ts);
+        self.track_descendants();
+        if let Some(open) = connections {
+            let open_now: HashSet<(u32, FlowKey)> = open.iter().map(|c| (c.pid, c.key())).collect();
+            for f in &mut self.flows {
+                if f.state == FlowState::Established && !open_now.contains(&(f.owner.pid, f.key)) {
+                    f.state = FlowState::Closed;
+                }
+            }
+            self.seed_connections(open, ts);
+        }
+        self.dirty = true;
+    }
+
+    /// Add every process of a system snapshot that is not known yet, untracked, linked to its
+    /// parent when the parent is older than the child.
+    fn merge_processes(&mut self, processes: &[SnapshotProcess], ts: Timestamp) {
+        let mut added: Vec<(ProcessKey, u32)> = Vec::new();
+        for p in processes {
+            let start = p.create_time.unwrap_or(ts);
+            if let Some(known) = self.live_by_pid.get(&p.pid).copied() {
+                if p.create_time.is_none() || (known.start - start).abs() < MERGE_SLACK_NS {
+                    continue;
+                }
+                self.close(known, ts, None);
+            }
             let key = ProcessKey { pid: p.pid, start };
             self.procs.insert(
                 key,
@@ -1141,52 +1278,63 @@ impl Engine {
                 },
             );
             self.live_by_pid.insert(p.pid, key);
+            added.push((key, p.parent_pid));
         }
-        // Parent links, only when the parent is older than the child.
-        for p in &processes {
-            let Some(child) = self.live_by_pid.get(&p.pid).copied() else {
+        // Parents only once everything is in: the snapshot is in no particular order.
+        for (key, parent_pid) in added {
+            let parent = self
+                .resolve_parent(parent_pid, key.start)
+                .filter(|p| p.pid != key.pid);
+            if let Some(node) = self.procs.get_mut(&key) {
+                node.parent = parent;
+            }
+        }
+    }
+
+    /// Mark every descendant of a tracked process as tracked. Children of children until
+    /// nothing changes.
+    fn track_descendants(&mut self) {
+        loop {
+            let found: Vec<ProcessKey> = self
+                .procs
+                .values()
+                .filter(|n| !n.tracked && n.parent.is_some_and(|p| self.is_tracked(p)))
+                .map(|n| n.key)
+                .collect();
+            if found.is_empty() {
+                return;
+            }
+            for k in found {
+                if let Some(n) = self.procs.get_mut(&k) {
+                    n.tracked = true;
+                }
+            }
+        }
+    }
+
+    /// Flows for connections that were open before anything was listening. Their bytes count
+    /// from here on.
+    fn seed_connections(&mut self, connections: &[OpenConnection], ts: Timestamp) {
+        for c in connections {
+            let Some(owner) = self.live_by_pid.get(&c.pid).copied() else {
                 continue;
             };
-            let parent = self.resolve_parent(p.parent_pid, child.start);
-            if let Some(node) = self.procs.get_mut(&child) {
-                node.parent = parent.filter(|pk| pk.pid != p.pid);
+            if !self.is_tracked(owner) {
+                continue;
+            }
+            let key = c.key();
+            let known = self
+                .flow_index
+                .get(&(owner, key))
+                .is_some_and(|&id| self.flows[id as usize].state != FlowState::Closed);
+            if known {
+                continue;
+            }
+            let op = if c.inbound { NetOp::Accept } else { NetOp::Connect };
+            if let Some(id) = self.create_flow(key, owner, ts, op) {
+                self.flows[id as usize].pre_existing = true;
             }
         }
-        let Some(root) = self.live_by_pid.get(&root_pid).copied() else {
-            log::warn!("attach: pid {root_pid} not in snapshot");
-            return;
-        };
-        if let Some(node) = self.procs.get_mut(&root) {
-            node.tracked = true;
-            node.root = true;
-            node.parent = None;
-            self.target = Some(format!("{} ({})", node.name, node.key.pid));
-        }
-        self.roots.push(root);
-        // Mark descendants. Children of children until nothing changes.
-        let mut changed = true;
-        while changed {
-            changed = false;
-            let keys: Vec<ProcessKey> = self.procs.keys().copied().collect();
-            for k in keys {
-                let (tracked, parent) = {
-                    let n = &self.procs[&k];
-                    (n.tracked, n.parent)
-                };
-                if tracked {
-                    continue;
-                }
-                if let Some(p) = parent {
-                    if self.procs.get(&p).map(|n| n.tracked).unwrap_or(false) {
-                        if let Some(n) = self.procs.get_mut(&k) {
-                            n.tracked = true;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-        }
-        self.dirty = true;
     }
 
     fn launch(
@@ -1197,7 +1345,22 @@ impl Engine {
         image_path: Option<String>,
         cmdline: Option<String>,
     ) {
+        // The rest of the machine is still running and only announces itself when a session
+        // starts, so what is known about it has to survive the change of target. Otherwise
+        // every other program's traffic would be parked and counted as unattributed.
+        let mut procs = std::mem::take(&mut self.procs);
+        let live_by_pid = std::mem::take(&mut self.live_by_pid);
+        let recent_exit = std::mem::take(&mut self.recent_exit);
         self.reset();
+        procs.retain(|_, n| n.is_live());
+        for n in procs.values_mut() {
+            n.tracked = false;
+            n.root = false;
+            n.totals = Totals::default();
+        }
+        self.procs = procs;
+        self.live_by_pid = live_by_pid;
+        self.recent_exit = recent_exit;
         let key = ProcessKey {
             pid,
             start: create_time,
@@ -1518,6 +1681,7 @@ mod tests {
         e.command(Command::Attach {
             root_pid: 600,
             processes: procs,
+            connections: Vec::new(),
         });
         let s = e.snapshot();
         let mut names: Vec<&str> = s.nodes.values().map(|n| n.name.as_str()).collect();
@@ -1532,6 +1696,7 @@ mod tests {
         e.command(Command::Attach {
             root_pid: 600,
             processes: vec![snap(600, 4, "target.exe", 20 * S)],
+            connections: Vec::new(),
         });
         e.apply(RawEvent::ProcessStart {
             ts: 50 * S,
@@ -1745,7 +1910,11 @@ mod tests {
     fn disconnect_closes_and_a_new_connect_on_the_same_tuple_is_a_new_flow() {
         let mut e = engine_with_child();
         e.apply(net(2 * S, 2, Proto::Tcp, NetOp::Connect, LOCAL, REMOTE, 0));
-        assert_eq!(e.snapshot().flows[0].state, FlowState::Connecting);
+        assert_eq!(
+            e.snapshot().flows[0].state,
+            FlowState::Established,
+            "the kernel logs a connect once it is established"
+        );
         e.apply(net(2 * S + 1, 2, Proto::Tcp, NetOp::Send, LOCAL, REMOTE, 5));
         e.apply(net(3 * S, 2, Proto::Tcp, NetOp::Disconnect, LOCAL, REMOTE, 0));
         e.apply(net(9 * S, 2, Proto::Tcp, NetOp::Connect, LOCAL, REMOTE, 0));
@@ -1841,7 +2010,8 @@ mod tests {
         let s = e.snapshot();
         assert_eq!(s.flows[0].state, FlowState::Closed);
         assert_eq!(s.flows[0].last_seen, 3 * S);
-        assert_eq!(s.flows[1].state, FlowState::Datagram, "datagrams have no state to close");
+        assert_eq!(s.flows[1].state, FlowState::Closed, "the socket went with the process");
+        assert_eq!(s.stats.flows_open, 0);
     }
 
     #[test]
@@ -1953,9 +2123,9 @@ mod tests {
         assert_eq!(s.stats.sni_names, 1);
         // ECH keeps only the outer name and ranks below a process-scoped DNS name.
         e.apply(net(3 * S, 2, Proto::Tcp, NetOp::Connect, "10.0.0.2:51001", "1.2.3.4:443", 0));
-        e.handle_packet(tcp_pkt(3 * S + 1, "10.0.0.2:51001", "1.2.3.4:443", 1, &hello_bytes(Some("public.example"), true)));
+        e.handle_packet(tcp_pkt(3 * S + 1, "10.0.0.2:51001", "1.2.3.4:443", 1, &hello_bytes(Some("cloudflare-ech.com"), true)));
         let s = e.snapshot();
-        assert_eq!(s.flows[1].name, NameHint::Ech(Some("public.example".into())));
+        assert_eq!(s.flows[1].name, NameHint::Ech(Some("cloudflare-ech.com".into())));
         // Plain HTTP gives up at the first byte and never names anything.
         e.apply(net(4 * S, 2, Proto::Tcp, NetOp::Connect, "10.0.0.2:51002", "1.2.3.4:80", 0));
         e.handle_packet(tcp_pkt(4 * S + 1, "10.0.0.2:51002", "1.2.3.4:80", 1, b"GET / HTTP/1.1\r\n"));
@@ -2127,9 +2297,9 @@ mod tests {
         fn ech_over_quic_shows_the_outer_name_only() {
             let mut e = engine_with_child();
             udp_flow(&mut e);
-            let dg = client_initial(V1, &DCID, 0, &crypto_frame(0, &hs(Some("public.example"), true)), 1200);
+            let dg = client_initial(V1, &DCID, 0, &crypto_frame(0, &hs(Some("cloudflare-ech.com"), true)), 1200);
             e.handle_packet(udp_pkt(2 * S + 1, LOCAL, REMOTE, &dg));
-            assert_eq!(e.snapshot().flows[0].name, NameHint::Ech(Some("public.example".into())));
+            assert_eq!(e.snapshot().flows[0].name, NameHint::Ech(Some("cloudflare-ech.com".into())));
         }
 
         #[test]
@@ -2195,5 +2365,237 @@ mod tests {
         // Unrelated names are still ignored.
         e.apply(start(2 * S + 5, 54, 50, "C:\\elsewhere\\other.exe", None));
         assert_eq!(e.snapshot().roots.len(), 2);
+    }
+
+    // ---- shared addresses, retargeting, pauses -------------------------------------------
+
+    #[test]
+    fn both_ends_of_a_loopback_connection_are_separate_flows() {
+        let mut e = engine_with_child();
+        e.apply(start(S, 3, 1, "server.exe", None));
+        let (a, b) = ("127.0.0.1:50000", "127.0.0.1:8080");
+        e.apply(net(2 * S, 2, Proto::Tcp, NetOp::Connect, a, b, 0));
+        e.apply(net(2 * S + 1, 3, Proto::Tcp, NetOp::Accept, b, a, 0));
+        e.apply(net(2 * S + 2, 2, Proto::Tcp, NetOp::Send, a, b, 100));
+        e.apply(net(2 * S + 3, 3, Proto::Tcp, NetOp::Recv, b, a, 100));
+        let s = e.snapshot();
+        assert_eq!(s.flows.len(), 2);
+        assert_eq!((s.flows[0].owner.pid, s.flows[0].up.bytes, s.flows[0].down.bytes), (2, 100, 0));
+        assert_eq!((s.flows[1].owner.pid, s.flows[1].up.bytes, s.flows[1].down.bytes), (3, 0, 100));
+        assert!(!s.flows[0].inbound && s.flows[1].inbound);
+        assert_eq!(s.stats.direction_swapped, 0);
+    }
+
+    #[test]
+    fn processes_sharing_a_multicast_port_keep_their_own_bytes() {
+        let mut e = engine_with_child();
+        e.apply(start(S, 3, 1, "other.exe", None));
+        let (a, b) = ("10.0.0.2:5353", "224.0.0.251:5353");
+        for i in 0..3 {
+            e.apply(net(2 * S + i, 2, Proto::Udp, NetOp::Send, a, b, 10));
+            e.apply(net(2 * S + i, 3, Proto::Udp, NetOp::Send, a, b, 1000));
+        }
+        let s = e.snapshot();
+        assert_eq!(s.flows.len(), 2, "taking turns does not make new flows");
+        let up = |name: &str| s.nodes.values().find(|n| n.name == name).unwrap().totals.bytes_up;
+        assert_eq!((up("child.exe"), up("other.exe")), (30, 3000));
+    }
+
+    #[test]
+    fn a_second_launch_still_knows_the_other_programs() {
+        let mut e = engine_with_child();
+        e.apply(start(S, 999, 4, "busy.exe", None));
+        e.command(Command::Launch {
+            pid: 50,
+            create_time: 5 * S,
+            name: "b.exe".into(),
+            image_path: None,
+            cmdline: None,
+        });
+        e.apply(net(6 * S, 999, Proto::Tcp, NetOp::Send, LOCAL, REMOTE, 10));
+        e.apply(net(6 * S, 2, Proto::Tcp, NetOp::Send, LOCAL, REMOTE, 10));
+        e.expire_parked(60 * S);
+        assert_eq!(e.stats().unattributed, 0);
+        assert_eq!(e.stats().ignored_untracked, 2, "the old target is just another program now");
+        let s = e.snapshot();
+        assert_eq!((s.nodes.len(), s.roots.len(), s.flows.len()), (1, 1, 0));
+    }
+
+    #[test]
+    fn untracked_processes_are_forgotten_when_they_exit() {
+        let mut e = engine_with_child();
+        for pid in 100..200 {
+            e.apply(start(2 * S, pid, 4, "shortlived.exe", None));
+            e.apply(end(3 * S, pid));
+        }
+        assert_eq!(e.snapshot().stats.processes_known, 2);
+        // Their last events are still told apart from those of an unknown process.
+        e.apply(net(3 * S + 1, 150, Proto::Tcp, NetOp::Send, LOCAL, REMOTE, 1));
+        assert_eq!((e.stats().ignored_untracked, e.stats().parked), (1, 0));
+    }
+
+    fn open(pid: u32, local: &str, remote: &str, inbound: bool) -> OpenConnection {
+        OpenConnection {
+            pid,
+            local: sa(local),
+            remote: sa(remote),
+            inbound,
+        }
+    }
+
+    #[test]
+    fn attach_lists_connections_that_are_already_open() {
+        let mut e = Engine::new();
+        e.command(Command::Attach {
+            root_pid: 600,
+            processes: vec![snap(600, 4, "target.exe", 20 * S), snap(700, 4, "other.exe", 20 * S)],
+            connections: vec![
+                open(600, LOCAL, REMOTE, false),
+                open(600, "[::ffff:10.0.0.2]:8080", "[::ffff:10.0.0.9]:40000", true),
+                open(700, "10.0.0.2:1", "10.0.0.3:2", false),
+            ],
+        });
+        let s = e.snapshot();
+        assert_eq!(s.flows.len(), 2, "the other program's connection is not ours");
+        assert!(s.flows.iter().all(|f| f.pre_existing && f.state == FlowState::Established));
+        assert!(!s.flows[0].inbound && s.flows[1].inbound);
+        assert_eq!(s.flows[1].key.local, sa("10.0.0.2:8080"));
+        // Its next bytes land on it, and it closes like any other.
+        let later = now();
+        e.apply(net(later, 600, Proto::Tcp, NetOp::Send, LOCAL, REMOTE, 5));
+        e.apply(net(later, 600, Proto::Tcp, NetOp::Disconnect, LOCAL, REMOTE, 0));
+        // One whose Connect was still in the pipe when the table was read is not old at all.
+        e.apply(net(later, 600, Proto::Tcp, NetOp::Accept, "10.0.0.2:8080", "10.0.0.9:40000", 0));
+        let s = e.snapshot();
+        assert_eq!(s.flows.len(), 2);
+        assert_eq!((s.flows[0].up.bytes, s.flows[0].state), (5, FlowState::Closed));
+        assert!(s.flows[0].pre_existing && !s.flows[1].pre_existing);
+    }
+
+    #[test]
+    fn resuming_catches_up_with_what_happened_during_the_pause() {
+        let mut e = Engine::new();
+        let (kept, dropped) = ("10.0.0.2:1000", "10.0.0.2:1001");
+        e.command(Command::Attach {
+            root_pid: 600,
+            processes: vec![
+                snap(600, 4, "target.exe", 20 * S),
+                snap(610, 600, "gone.exe", 21 * S),
+                snap(620, 600, "reused.exe", 22 * S),
+            ],
+            connections: vec![open(600, kept, REMOTE, false), open(600, dropped, REMOTE, false)],
+        });
+        e.apply(net(30 * S, 600, Proto::Tcp, NetOp::Send, kept, REMOTE, 7));
+        // While nobody listened: 610 exited, 620 exited and its PID went to someone else, 630
+        // was started, one connection closed and another opened.
+        e.command(Command::Resync {
+            processes: vec![
+                snap(600, 4, "target.exe", 20 * S),
+                snap(620, 4, "stranger.exe", 90 * S),
+                snap(630, 600, "new.exe", 91 * S),
+            ],
+            connections: Some(vec![
+                open(600, kept, REMOTE, false),
+                open(630, "10.0.0.2:1002", REMOTE, false),
+            ]),
+        });
+        let s = e.snapshot();
+        let live = |name: &str| s.nodes.values().find(|n| n.name == name).map(|n| n.is_live());
+        assert_eq!(live("target.exe"), Some(true));
+        assert_eq!(live("gone.exe"), Some(false));
+        assert_eq!(live("reused.exe"), Some(false));
+        assert_eq!(live("stranger.exe"), None);
+        assert_eq!(live("new.exe"), Some(true));
+        assert_eq!(s.target.as_deref(), Some("target.exe (600)"));
+        let states: Vec<(u32, FlowState)> = s.flows.iter().map(|f| (f.owner.pid, f.state)).collect();
+        assert_eq!(
+            states,
+            [
+                (600, FlowState::Established),
+                (600, FlowState::Closed),
+                (630, FlowState::Established)
+            ]
+        );
+        assert_eq!(s.flows[0].up.bytes, 7, "what was counted before the pause stays");
+
+        // Without a connection table nothing is assumed about the connections.
+        e.command(Command::Resync {
+            processes: vec![snap(600, 4, "target.exe", 20 * S), snap(630, 600, "new.exe", 91 * S)],
+            connections: None,
+        });
+        assert_eq!(e.snapshot().stats.flows_open, 2);
+    }
+
+    #[test]
+    fn exported_frames_are_in_capture_order() {
+        let mut e = engine_with_child();
+        let (l2, r2) = ("10.0.0.2:51001", "93.184.216.35:443");
+        e.apply(net(2 * S, 2, Proto::Tcp, NetOp::Connect, LOCAL, REMOTE, 0));
+        e.handle_packet(tcp_pkt(2 * S + 10, l2, r2, 1, b"parked"));
+        e.handle_packet(tcp_pkt(2 * S + 20, LOCAL, REMOTE, 1, b"matched at once"));
+        e.apply(net(2 * S + 5, 2, Proto::Tcp, NetOp::Connect, l2, r2, 0));
+        let ts: Vec<i64> = e.packet_dump().packets.iter().map(|p| p.ts).collect();
+        assert_eq!(ts, [2 * S + 10, 2 * S + 20]);
+    }
+
+    #[test]
+    fn another_programs_download_does_not_push_out_our_handshake() {
+        let mut e = engine_with_child();
+        e.apply(start(S, 999, 4, "downloader.exe", None));
+        let (dl, cdn) = ("10.0.0.2:60000", "5.6.7.8:443");
+        let body = vec![0u8; 1400];
+        e.handle_packet(tcp_pkt(2 * S, cdn, dl, 1, &body));
+        assert_eq!(e.stats().packets_parked, 1);
+        e.apply(net(2 * S, 999, Proto::Tcp, NetOp::Recv, dl, cdn, 1400));
+        assert_eq!(e.stats().packets_parked, 0, "known to be someone else's: let go at once");
+        // Our hello waits for its Connect event while far more than the parking lot goes by.
+        e.handle_packet(tcp_pkt(3 * S, LOCAL, REMOTE, 1, &hello_bytes(Some("ours.example"), false)));
+        for i in 0..(2 * PACKET_PARK_MAX_BYTES / 1400) as i64 {
+            e.handle_packet(tcp_pkt(3 * S + i, cdn, dl, 1, &body));
+        }
+        e.apply(net(3 * S, 2, Proto::Tcp, NetOp::Connect, LOCAL, REMOTE, 0));
+        assert_eq!(e.snapshot().flows[0].name, NameHint::Sni("ours.example".into()));
+    }
+
+    #[test]
+    fn addresses_another_program_used_can_become_ours() {
+        let mut e = engine_with_child();
+        e.apply(start(S, 999, 4, "other.exe", None));
+        e.handle_packet(tcp_pkt(2 * S, "10.0.0.2:9", "10.0.0.3:9", 1, b"packet layer is on"));
+        let hello = hello_bytes(Some("ours.example"), false);
+        // Closed by the other program, then opened by us.
+        e.apply(net(2 * S, 999, Proto::Tcp, NetOp::Send, LOCAL, REMOTE, 1));
+        e.apply(net(2 * S + 1, 999, Proto::Tcp, NetOp::Disconnect, LOCAL, REMOTE, 0));
+        e.handle_packet(tcp_pkt(2 * S + 2, LOCAL, REMOTE, 1, &hello));
+        assert_eq!(e.stats().packets_parked, 2);
+        // Not seen closing, but silent for long enough.
+        let other = "10.0.0.2:51009";
+        e.apply(net(2 * S, 999, Proto::Tcp, NetOp::Send, other, REMOTE, 1));
+        e.handle_packet(tcp_pkt(3 * S, other, REMOTE, 1, &hello));
+        assert_eq!(e.stats().packets_foreign, 1);
+        e.handle_packet(tcp_pkt(2 * S + FOREIGN_TTL_NS, other, REMOTE, 1, &hello));
+        assert_eq!(e.stats().packets_parked, 3);
+    }
+
+    #[test]
+    fn a_dummy_ech_extension_does_not_hide_the_name() {
+        // What Chromium and Firefox send to every site, and what DNS guesses in the meantime.
+        let mut e = engine_with_child();
+        e.apply(dns(S, 777, "someone-elses-lookup.example", &["93.184.216.34"]));
+        e.apply(net(2 * S, 2, Proto::Tcp, NetOp::Connect, LOCAL, REMOTE, 0));
+        assert_eq!(e.snapshot().flows[0].name.name(), Some("someone-elses-lookup.example"));
+        e.handle_packet(tcp_pkt(2 * S + 1, LOCAL, REMOTE, 1, &hello_bytes(Some("shop.example"), true)));
+        assert_eq!(e.snapshot().flows[0].name, NameHint::Sni("shop.example".into()));
+    }
+
+    #[test]
+    fn a_known_ech_front_never_replaces_a_dns_name() {
+        let mut e = engine_with_child();
+        let front = hello_bytes(Some("cloudflare-ech.com"), true);
+        e.apply(net(2 * S, 2, Proto::Tcp, NetOp::Connect, LOCAL, REMOTE, 0));
+        e.handle_packet(tcp_pkt(2 * S + 1, LOCAL, REMOTE, 1, &front));
+        assert_eq!(e.snapshot().flows[0].name, NameHint::Ech(Some("cloudflare-ech.com".into())));
+        e.apply(dns(3 * S, 2, "hidden.example", &["93.184.216.34"]));
+        assert_eq!(e.snapshot().flows[0].name.name(), Some("hidden.example"));
     }
 }

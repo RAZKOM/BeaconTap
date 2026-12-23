@@ -1,12 +1,16 @@
+use beacontap::ui::picker::LaunchForm;
 use beacontap::ui::{App, StartupAction};
 
 fn usage() -> ! {
     eprintln!(
         "{} {}\n\n\
-         usage: beacontap [--attach <pid>] [--launch <exe> [--args \"<args>\"]] [--packets] [--follow-name]\n\
+         usage: beacontap [--attach <pid>] [--launch <exe> [--args \"<args>\"] [--hold] [--as-admin]]\n\
+                \x20         [--packets] [--follow-name]\n\
                 \x20         [--headless [--out <folder>] [--duration <seconds>]] [--spike [seconds]]\n\n\
          --attach <pid>       start watching a running process\n\
          --launch <exe>       start the program and watch it; --args adds arguments\n\
+         --hold               with --launch: keep it paused until you click Resume\n\
+         --as-admin           with --launch: run it as administrator, like BeaconTap itself\n\
          --packets            turn the packet layer on from the start\n\
          --follow-name        also follow new processes named like a tracked one\n\
          --headless           no window: capture until the target exits or --duration is up,\n\
@@ -39,17 +43,27 @@ fn main() {
             "--launch" => {
                 i += 1;
                 let exe = args.get(i).cloned().unwrap_or_else(|| usage());
-                startup.launch = Some((exe, String::new()));
+                startup.launch = Some(LaunchForm {
+                    exe,
+                    ..Default::default()
+                });
             }
             "--args" => {
                 i += 1;
                 let a = args.get(i).cloned().unwrap_or_else(|| usage());
-                if let Some((_, args_slot)) = startup.launch.as_mut() {
-                    *args_slot = a;
-                } else {
-                    usage();
+                match startup.launch.as_mut() {
+                    Some(l) => l.args = a,
+                    None => usage(),
                 }
             }
+            "--hold" => match startup.launch.as_mut() {
+                Some(l) => l.hold = true,
+                None => usage(),
+            },
+            "--as-admin" => match startup.launch.as_mut() {
+                Some(l) => l.elevated = true,
+                None => usage(),
+            },
             "--spike" => {
                 let secs = args.get(i + 1).and_then(|s| s.parse::<u64>().ok());
                 if secs.is_some() {
@@ -68,7 +82,10 @@ fn main() {
                 i += 1;
                 duration = Some(args.get(i).and_then(|s| s.parse().ok()).unwrap_or_else(|| usage()));
             }
-            "--log" | "-v" => verbose = true,
+            "--log" | "-v" => {
+                verbose = true;
+                startup.log = true;
+            }
             "-h" | "--help" | "/?" => usage(),
             other => {
                 eprintln!("unknown argument {other}");
@@ -87,6 +104,10 @@ fn main() {
         std::process::exit(beacontap::capture::spike::run(secs));
     }
     if headless {
+        if startup.launch.as_ref().is_some_and(|l| l.hold) {
+            eprintln!("headless: --hold needs the window; nobody could click Resume");
+            std::process::exit(beacontap::headless::EXIT_USAGE);
+        }
         let opts = beacontap::headless::HeadlessOptions {
             attach: startup.attach,
             launch: startup.launch.clone(),
@@ -99,6 +120,9 @@ fn main() {
     }
     if follow_name {
         startup.follow_same_name = true;
+    }
+    if !verbose {
+        beacontap::capture::winutil::drop_own_console();
     }
 
     // The window size comes from the settings file; everything else in it is read by the app.

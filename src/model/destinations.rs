@@ -124,6 +124,7 @@ mod tests {
             last_seen: id as i64 * 10 + 5,
             name,
             loopback: false,
+            pre_existing: false,
         }
     }
 

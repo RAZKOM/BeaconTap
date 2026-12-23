@@ -3,6 +3,7 @@
 
 pub mod adapters;
 pub mod classic_process;
+pub mod connections;
 pub mod elevation;
 pub mod etw;
 pub mod etw_raw;
@@ -17,7 +18,21 @@ use crate::model::{EngineInput, ProcessEventSource, RawPacket};
 use ferrisetw2::trace::TraceTrait;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// Held while capturing. The ETW session names are fixed and starting a capture clears stale
+/// ones, so without this a second BeaconTap would silently cut off the first.
+const CAPTURE_LOCK: &str = "Global\\BeaconTap-Capture";
+
+/// Take the machine-wide right to capture, or say who has it.
+pub fn capture_lock() -> Result<winutil::NamedLock, CaptureError> {
+    winutil::NamedLock::acquire(CAPTURE_LOCK)?.ok_or_else(|| {
+        CaptureError::Other(
+            "another BeaconTap is already capturing; stop it there or close it first".into(),
+        )
+    })
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum CaptureError {
@@ -74,6 +89,16 @@ pub struct CaptureHandle {
     pub process_source: ProcessEventSource,
     /// Non-fatal problems met while starting, in plain words for the UI.
     pub warnings: Vec<String>,
+    health: Mutex<Health>,
+    /// Last, so that it is released after the sessions are gone.
+    _lock: winutil::NamedLock,
+}
+
+/// What was last learned about the control session, which only its name can be asked for.
+struct Health {
+    at: Instant,
+    control_lost: u64,
+    control_running: bool,
 }
 
 impl CaptureHandle {
@@ -83,6 +108,7 @@ impl CaptureHandle {
         tx: SyncSender<EngineInput>,
         packet_tx: SyncSender<RawPacket>,
     ) -> Result<Self, CaptureError> {
+        let lock = capture_lock()?;
         let stats = Arc::new(CaptureStats::default());
         let mut warnings = Vec::new();
         etw::stop_stale_sessions();
@@ -124,6 +150,12 @@ impl CaptureHandle {
             stats,
             process_source: source,
             warnings,
+            health: Mutex::new(Health {
+                at: Instant::now(),
+                control_lost: 0,
+                control_running: true,
+            }),
+            _lock: lock,
         })
     }
 
@@ -159,12 +191,45 @@ impl CaptureHandle {
     /// Events ETW itself reports as lost (buffers full before the consumer drained them).
     pub fn etw_lost(&self) -> u64 {
         let k = self.kernel.as_ref().map(|t| t.events_lost()).unwrap_or(0);
-        let c = self
-            .control
-            .as_ref()
-            .map(|t| t.events_lost() as u64)
-            .unwrap_or(0);
-        k + c
+        k + self.poll_control(|h| h.control_lost)
+    }
+
+    /// Ask Windows about the control session, at most once a second. `ferrisetw2` has a loss
+    /// counter of its own, but it reads a field Windows never fills in.
+    fn poll_control<T>(&self, get: impl Fn(&Health) -> T) -> T {
+        let mut h = match self.health.lock() {
+            Ok(h) => h,
+            Err(p) => p.into_inner(),
+        };
+        if h.at.elapsed() >= Duration::from_secs(1) {
+            h.at = Instant::now();
+            match etw_raw::lost_by_name(etw::CONTROL_SESSION) {
+                Ok(Some(lost)) => {
+                    h.control_lost = lost;
+                    h.control_running = true;
+                }
+                Ok(None) => h.control_running = false,
+                Err(e) => log::debug!("control session query: {e}"),
+            }
+        }
+        get(&h)
+    }
+
+    /// The name of a session that has ended without us stopping it. Nothing arrives from it any
+    /// more, so carrying on would show a capture that is not one.
+    pub fn dead_session(&self) -> Option<&'static str> {
+        if self.kernel.as_ref().is_some_and(|k| !k.is_running()) {
+            Some(etw::KERNEL_SESSION)
+        } else if self.control.is_some() && !self.poll_control(|h| h.control_running) {
+            Some(etw::CONTROL_SESSION)
+        } else {
+            None
+        }
+    }
+
+    /// Like [`CaptureHandle::dead_session`] for the packet layer, which the rest can do without.
+    pub fn packets_died(&self) -> bool {
+        self.packets.as_ref().is_some_and(|p| !p.is_running())
     }
 
     /// Events ETW has delivered to our callbacks so far.

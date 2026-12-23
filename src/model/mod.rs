@@ -150,13 +150,41 @@ pub struct SnapshotProcess {
     pub session_id: Option<u32>,
 }
 
+/// An established TCP connection from the system's connection table, for the ones that were
+/// opened before anything was listening.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenConnection {
+    pub pid: u32,
+    pub local: SocketAddr,
+    pub remote: SocketAddr,
+    /// The process also listens on the local port, so the other side opened it.
+    pub inbound: bool,
+}
+
+impl OpenConnection {
+    pub fn key(&self) -> FlowKey {
+        FlowKey {
+            proto: Proto::Tcp,
+            local: normalize_addr(self.local),
+            remote: normalize_addr(self.remote),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     /// Follow an already running process. `processes` is the full system snapshot taken at the
-    /// same moment, used to build the initial tree.
+    /// same moment, used to build the initial tree; `connections` is what it already has open.
     Attach {
         root_pid: u32,
         processes: Vec<SnapshotProcess>,
+        connections: Vec<OpenConnection>,
+    },
+    /// The capture was paused and is running again with the same target: bring the tree and
+    /// the connections up to date. `connections` is `None` when the table could not be read.
+    Resync {
+        processes: Vec<SnapshotProcess>,
+        connections: Option<Vec<OpenConnection>>,
     },
     /// Follow a process the launcher just created. Its Start event will arrive shortly and
     /// merge into this node.
@@ -297,6 +325,8 @@ pub struct EngineStats {
     pub packets_parked: usize,
     /// Frames that never matched a tracked flow within the parking window.
     pub packets_expired: u64,
+    /// Frames of connections known to belong to other programs, dropped without waiting.
+    pub packets_foreign: u64,
     pub packets_stored: usize,
     pub packet_store_bytes: usize,
     pub packets_evicted: u64,

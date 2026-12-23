@@ -63,8 +63,6 @@ impl FlowKey {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FlowState {
-    /// Connect seen, no data yet.
-    Connecting,
     Established,
     Closed,
     /// UDP: no connection state to speak of.
@@ -74,7 +72,6 @@ pub enum FlowState {
 impl FlowState {
     pub fn label(self) -> &'static str {
         match self {
-            FlowState::Connecting => "connecting",
             FlowState::Established => "open",
             FlowState::Closed => "closed",
             FlowState::Datagram => "datagram",
@@ -114,8 +111,8 @@ pub enum NameHint {
     Sni(Arc<str>),
     /// Server name from the ClientHello inside this UDP flow's QUIC Initial packets.
     Quic(Arc<str>),
-    /// The ClientHello used Encrypted Client Hello: the real name is hidden, this is the public
-    /// outer name when there was one.
+    /// The ClientHello hid the real name with Encrypted Client Hello: this is the public outer
+    /// name when there was one. See [`super::wire::ClientHello::hides_name`].
     Ech(Option<Arc<str>>),
 }
 
@@ -191,6 +188,10 @@ pub struct Flow {
     pub name: NameHint,
     /// Remote end is a loopback address. Hidden by default in the UI.
     pub loopback: bool,
+    /// Already open when the capture began, so `first_seen` is when it was noticed and the
+    /// counters miss whatever came before.
+    #[serde(default)]
+    pub pre_existing: bool,
 }
 
 impl Flow {
