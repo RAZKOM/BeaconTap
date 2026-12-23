@@ -135,6 +135,7 @@ fn main() {
         viewport: egui::ViewportBuilder::default()
             .with_title(beacontap::APP_NAME)
             .with_app_id("com.razkom.beacontap")
+            .with_icon(beacontap::ui::app_icon())
             .with_inner_size(size)
             .with_min_inner_size([820.0, 520.0])
             .with_maximized(saved.window_maximized),

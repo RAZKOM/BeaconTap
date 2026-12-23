@@ -162,6 +162,8 @@ On start, check `TokenElevation`. Not elevated: the picker still works (Toolhelp
 | `etherparse` 0.21 (packet layer only) | Ethernet/VLAN/IPv4/IPv6/TCP/UDP header parsing | hand parsing, easy to get wrong on options and extension headers |
 | `aes-gcm` 0.10, `aes` 0.8, `hkdf` 0.12, `sha2` 0.10 (feature `quic-sni`, default on) | QUIC Initial packet decryption for the ClientHello: HKDF-SHA256 key schedule, AES-128-GCM payload, AES-ECB header protection. RustCrypto, pure Rust, no build scripts; 25 crates in the tree, all small. The 0.10/0.8/0.12 lines are kept because the next majors are an API migration with nothing we need. | `ring` (C and assembly, build script), or AES/GCM/SHA-256 by hand (about 500 lines, no secret to protect since the keys are public, but a correctness risk for no gain) |
 
+Build only: `winres` 0.1 puts the icon and version details into the exe (`build.rs`), as in the sibling apps. It needs `rc.exe` from the Windows SDK. The artwork in `assets/` is the brand icon from razkom.com; the `.ico` holds 16 to 256 px.
+
 Not used: `pcap-file` (3.0 is an rc, 2.x drags in extra deps; pcapng with SHB, IDB and EPB comment options is about 150 lines and gets a round-trip test against `tshark`). `crossbeam-channel` (std `sync_channel` has `try_send`). Any DNS or public-suffix crate.
 
 QUIC SNI needs Initial-packet decryption (HKDF-SHA256 plus AES-128-GCM). That is `hkdf` + `sha2` + `aes-gcm` from RustCrypto behind a `quic-sni` feature, default on; `cargo build --no-default-features` leaves them out. Built after M4, see section 11.

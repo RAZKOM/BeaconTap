@@ -13,6 +13,12 @@ pub use app::{App, StartupAction};
 use crate::model::{ProcessKey, Snapshot};
 use std::collections::HashSet;
 
+/// The icon for the title bar and the taskbar. The exe has its own copy for Explorer.
+pub fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../../assets/beacontap.png"))
+        .unwrap_or_default()
+}
+
 /// Keys of `selected` and every tracked descendant, or `None` for "everything".
 pub fn subtree(snapshot: &Snapshot, selected: Option<ProcessKey>) -> Option<HashSet<ProcessKey>> {
     let root = selected?;
@@ -75,6 +81,13 @@ pub fn fmt_count(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_icon_decodes() {
+        let icon = app_icon();
+        assert_eq!((icon.width, icon.height), (256, 256));
+        assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
 
     #[test]
     fn bytes() {

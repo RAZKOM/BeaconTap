@@ -38,7 +38,7 @@ Why admin? The process and network events come from Event Tracing for Windows, a
 
 ## Building
 
-You need Rust 1.95+ and Windows 10 1809+ (x64).
+You need Rust 1.95+, the Windows SDK (for the exe's icon and version details) and Windows 10 1809+ (x64).
 
 ```
 cargo build --release
